@@ -1420,9 +1420,13 @@ class Bridge:
                     code, out = 503, {"ok": False, "error": "unavailable", "detail": str(exc)}
                 self.reply(code, out, origin)
 
+        class Server(ThreadingHTTPServer):
+            # Windows would let a second program listen on a port that is in use if this were set there
+            allow_reuse_address = os.name != "nt"
+
         for port in BRIDGE_PORTS:
             try:
-                self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+                self.server = Server(("127.0.0.1", port), Handler)
             except OSError:
                 continue
             self.server.daemon_threads = True

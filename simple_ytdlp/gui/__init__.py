@@ -49,5 +49,8 @@ def self_test() -> int:
     image = app.grab().toImage()
     colours = {image.pixelColor(x, y).name() for x in range(0, image.width(), 40) for y in range(0, image.height(), 40)}
     ok = image.width() >= 700 and len(colours) >= 3 and app.view.model().rowCount() == len(app.items)
+    font = app.font()
+    print(f"platform {qt.platformName()}, style {qt.style().objectName()}, font {font.family()} "
+          f"{font.pointSizeF():g} pt ({app.fontMetrics().height()} px), window {app.width()}x{app.height()}")
     print("self-test ok" if ok else f"self-test FAILED: {image.width()}x{image.height()}, {len(colours)} colours")
     return 0 if ok else 1

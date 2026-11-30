@@ -125,7 +125,7 @@ class BuildArgs(unittest.TestCase):
     def test_name_template(self):
         self.assertTrue(self.value(self.args(), "-o").endswith("%(title)s.%(ext)s"))
         self.assertTrue(self.value(self.args(name_template="a - %(title)s"), "-o").endswith("a - %(title)s.%(ext)s"))
-        self.assertIn("%(uploader)s/", self.value(self.args(sort_by_uploader=True), "-o"))
+        self.assertIn("%(uploader)s/", self.value(self.args(sort_by_uploader=True), "-o").replace("\\", "/"))
         self.assertTrue(self.value(self.args(name_template="x.%(ext)s"), "-o").endswith("x.%(ext)s"))
 
     def test_cut_chapters_and_extras(self):
@@ -681,7 +681,7 @@ class Autostart(unittest.TestCase):
             self.assertEqual(app.launch_command(frozen=True, platform="win32"), [r"C:\Apps\simple-ytdlp.exe"])
         with mock.patch.object(app.sys, "executable", "/Applications/simple-ytdlp.app/Contents/MacOS/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="darwin"),
-                             ["/usr/bin/open", "-a", "/Applications/simple-ytdlp.app", "--args"])
+                             ["/usr/bin/open", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
         with mock.patch.object(app.sys, "executable", "/opt/simple-ytdlp/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="linux"), ["/opt/simple-ytdlp/simple-ytdlp"])
         cmd = app.launch_command(frozen=False, platform="linux")

@@ -58,7 +58,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      QT_QPA_PLATFORM: offscreen
+      # Windows runners have a desktop: the tests use the real window system there (real fonts, real tray)
+      QT_QPA_PLATFORM: ${{ matrix.os == 'windows-latest' && 'windows' || 'offscreen' }}
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v7

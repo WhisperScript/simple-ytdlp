@@ -1881,6 +1881,9 @@ class Options(GuiCase):
         self.assertEqual(switch.isChecked(), before, "the switch follows the option")
 
     def test_clipboard_watcher_adds_only_new_links(self):
+        patch = mock.patch.object(mod, "IS_MAC", False)       # a Mac asks pbpaste (see Responsiveness); this is
+        patch.start()                                         # the path through Qt's clipboard
+        self.addCleanup(patch.stop)
         set_clip(U("from_clip_before"))
         app.clip_watch_var.set(True)
         self.addCleanup(lambda: app.clip_watch_var.set(False))
