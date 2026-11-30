@@ -37,8 +37,20 @@ def run(background: bool = False) -> int:
 def self_test() -> int:
     """Open the window off screen, paint it once and quit: 0 if that worked. The release build runs this on every
     system to make sure the packaged program starts at all. Nothing is downloaded or registered."""
-    import faulthandler
-    faulthandler.dump_traceback_later(90, exit=True)
+    import threading
+    watchdog = threading.Timer(90, os._exit, (3,))             # a start that hangs must not hang the build
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        return _self_test()
+    except Exception as e:                     # a windowed program would show a dialog and wait for a click
+        print(f"self-test FAILED: {e!r}")
+        return 2
+    finally:
+        watchdog.cancel()
+
+
+def _self_test() -> int:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     qt = QApplication.instance() or QApplication(sys.argv[:1])
     for name in ("_sync_login", "_startup_tools", "_check_app_update", "_bridge_apply"):
