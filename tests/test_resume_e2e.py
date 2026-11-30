@@ -4,7 +4,7 @@ A local HTTP server (tests/range_server.py) plays the video host: it supports Ra
 and can drop connections. The window downloads from it, is paused, loses its partial file's tail or sees the
 network fail - and every time the finished file must be bit-identical to the source.
 
-Needs Tk, a display and the yt-dlp package (pip install yt-dlp); skipped otherwise.
+Needs the yt-dlp package (pip install yt-dlp); skipped otherwise.
 """
 import faulthandler
 import hashlib
@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gui_support as gs  # noqa: E402
 from range_server import RangeServer  # noqa: E402
 
-mod = root = app = server = None
+mod = qt = app = server = None
 WORK = OUT = SOURCE = None
 SOURCE_SHA = ""
 _patches: list = []
@@ -35,8 +35,8 @@ def sha256(path) -> str:
 
 
 def setUpModule():
-    global mod, root, app, server, WORK, OUT, SOURCE, SOURCE_SHA
-    gs.require_gui()
+    global mod, qt, app, server, WORK, OUT, SOURCE, SOURCE_SHA
+    gs.qt_app()
     if importlib.util.find_spec("yt_dlp") is None:
         raise unittest.SkipTest("yt-dlp is not installed (pip install yt-dlp)")
     mod, _ = gs.load_app()
@@ -53,7 +53,7 @@ def setUpModule():
     ])
     for p in _patches:
         p.start()
-    mod, root, app = gs.start_app({"mode": "video", "parallel": 1, "autostart": False, "archive": False,
+    mod, qt, app = gs.start_app({"mode": "video", "parallel": 1, "autostart": False, "archive": False,
                                    "args": "--no-embed-metadata", "out": str(OUT), "single": True})
     faulthandler.dump_traceback_later(420, exit=True)
 
@@ -62,15 +62,15 @@ def tearDownModule():
     faulthandler.cancel_dump_traceback_later()
     for it in list(app.items):
         it.stop.set()
-    gs.pump(root, 300)
-    gs.close_app(root)
+    gs.pump(qt, 300)
+    gs.close_app(app)
     server.close()
     for p in _patches:
         p.stop()
 
 
 def wait(condition, timeout=60.0):
-    return gs.wait_until(root, condition, timeout)
+    return gs.wait_until(qt, condition, timeout)
 
 
 class ResumeEndToEnd(unittest.TestCase):
@@ -80,7 +80,7 @@ class ResumeEndToEnd(unittest.TestCase):
         app._drop(list(app.items))
         app.running = False
         app._items_changed()
-        gs.pump(root, 300)                                   # let stopped processes finish
+        gs.pump(qt, 300)                                   # let stopped processes finish
         server.reset()
         shutil.rmtree(OUT, ignore_errors=True)
         app.clear_log()
@@ -107,10 +107,10 @@ class ResumeEndToEnd(unittest.TestCase):
         kept = mod.partial_size(item.dests)
         self.assertTrue(0 < kept < server.size, f"{kept:,} of {server.size:,} bytes")
         self.assertGreater(item.pct, 10)
-        gs.pump(root, 300)
+        gs.pump(qt, 300)
         self.assertEqual(mod.partial_size(item.dests), kept, "the download kept going after 'Pause'")
-        row = app.view.row_for(item)
-        self.assertTrue(row.status.cget("text").startswith("Paused at") and row.primary.cget("text") == "Resume")
+        row = app.view.card(item)
+        self.assertTrue(row["full"]["status"].startswith("Paused at") and row["primary_text"] == "Resume")
 
         app.resume_item(item)
         self.assertTrue(wait(lambda: item.status == "done", 60), item.status)
@@ -147,8 +147,8 @@ class ResumeEndToEnd(unittest.TestCase):
         item, identical = self.crash_and_tear(repair=True)
         self.assertEqual(item.status, "done")
         self.assertTrue(identical, "the repaired download differs from the source")
-        gs.pump(root, 100)
-        self.assertIn("re-fetching the last", app.log_box.get("1.0", "end"))
+        gs.pump(qt, 100)
+        self.assertIn("re-fetching the last", app.log_text())
         self.assertGreater([r[0] for r in server.requests][-1], 0, "it should continue inside the file")
 
     def test_dropped_connections_are_retried_and_continued(self):
@@ -158,13 +158,13 @@ class ResumeEndToEnd(unittest.TestCase):
             app.start_item(item)
             seen = []
             done = wait(lambda: item.status == "done" or (
-                seen.append("retrying in" in (app.view.row_for(item).status.cget("text") if app.view.row_for(item) else ""))
+                seen.append("retrying in" in app.view.card(item)["full"]["status"])
                 or False), 90)
         self.assertTrue(done, f"{item.status}: {item.error!r}")
         self.assertEqual(sha256(self.final_file()), SOURCE_SHA)
         self.assertTrue(any(seen), "the card never showed the retry countdown")
-        gs.pump(root, 100)
-        self.assertIn("Network problem - retrying in", app.log_box.get("1.0", "end"))
+        gs.pump(qt, 100)
+        self.assertIn("Network problem - retrying in", app.log_text())
         self.assertEqual(item.retries, 0)
         self.assertGreaterEqual(sum(1 for r in server.requests if r[0] > 0), 3, [r[0] for r in server.requests])
         self.assertLess(server.sent, server.size * 1.2, f"{server.sent / server.size:.2f}x of the file was transferred")

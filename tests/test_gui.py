@@ -1,6 +1,6 @@
 """Tests of the real window, driven with a fake yt-dlp (tests/fake_ytdlp.py).
 
-They need Tk and a display - CI runs them under Xvfb, everywhere else the module is skipped.
+They run on Qt's offscreen platform, so they need no display and work on Linux, Windows and macOS alike.
 All tests share one window; every test starts from an empty queue (see GuiCase.setUp).
 """
 import faulthandler
@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -21,30 +22,42 @@ import gui_support as gs  # noqa: E402
 FAKE = Path(__file__).resolve().parent / "fake_ytdlp.py"
 FULL_SIZE = 4_000_000                       # what the fake "downloads"
 
-mod = root = app = None                     # the app module, the Tk root and the App (see setUpModule)
+mod = qt = app = None                       # the core module, the QApplication and the window (see setUpModule)
+win = dialogs = theme = queue = cli = None  # the GUI modules of the isolated package
+Qt = QTest = QPoint = None
 WORK = None                                 # folder of the fake's call log, counters and thumbnails
 DEFAULT_AUTOSTART = None
 _patches: list = []
 
 
 def setUpModule():
-    global mod, root, app, WORK, DEFAULT_AUTOSTART
-    gs.require_gui()
+    global mod, qt, app, win, dialogs, theme, queue, cli, Qt, QTest, QPoint, WORK, DEFAULT_AUTOSTART
     mod, _ = gs.load_app()
+    qt = gs.qt_app()
+    import importlib
+    from PySide6.QtCore import QPoint as _QPoint, Qt as _Qt
+    from PySide6.QtGui import QImage
+    from PySide6.QtTest import QTest as _QTest
+    Qt, QTest, QPoint = _Qt, _QTest, _QPoint
+    win = gs.gui()
+    dialogs, theme, queue, cli = (importlib.import_module(f"simple_ytdlp.{name}")
+                                  for name in ("gui.dialogs", "gui.theme", "gui.queue", "cli"))
     WORK = gs.scratch_dir("fake-")
-    from PIL import Image
-    Image.new("RGB", (640, 360), (200, 70, 70)).save(WORK / "t.jpg")
-    Image.new("RGB", (360, 640), (70, 70, 200)).save(WORK / "p.jpg")
+    for name, size, colour in (("t.jpg", (640, 360), 0xC84646), ("p.jpg", (360, 640), 0x4646C8)):
+        image = QImage(*size, QImage.Format_RGB32)
+        image.fill(colour)
+        assert image.save(str(WORK / name)), "Qt cannot write JPEG files here"
     os.environ["FAKE_YTDLP_DIR"] = str(WORK)
     _patches.extend([                        # the fake replaces yt-dlp: no network, nothing gets installed
         mock.patch.object(mod, "find_ytdlp", lambda: [sys.executable, str(FAKE)]),
         mock.patch.object(mod, "ensure_tools", lambda log=print: True),
         mock.patch.object(mod, "find_js_runtime", lambda: []),
         mock.patch.object(mod, "find_ffmpeg", lambda: ("ffmpeg", "system")),
+        mock.patch.object(mod, "check_app_update", lambda: None),
     ])
     for p in _patches:
         p.start()
-    mod, root, app = gs.start_app({"mode": "video", "parallel": 2})
+    mod, qt, app = gs.start_app({"mode": "video", "parallel": 2})
     DEFAULT_AUTOSTART = app.auto_var.get()
     faulthandler.dump_traceback_later(420, exit=True)        # a stuck window must not hang the CI job
 
@@ -53,8 +66,8 @@ def tearDownModule():
     faulthandler.cancel_dump_traceback_later()
     for it in list(app.items):
         it.stop.set()
-    gs.pump(root, 300)
-    gs.close_app(root)
+    gs.pump(qt, 300)
+    gs.close_app(app)
     for p in _patches:
         p.stop()
     os.environ.pop("FAKE_YTDLP_DIR", None)
@@ -65,11 +78,11 @@ def U(name):
 
 
 def pump(ms=50):
-    gs.pump(root, ms)
+    gs.pump(qt, ms)
 
 
 def wait(condition, timeout=20.0):
-    return gs.wait_until(root, condition, timeout)
+    return gs.wait_until(qt, condition, timeout)
 
 
 def mk(n, status="queued", title=None):
@@ -93,12 +106,32 @@ def calls():
 
 
 def labels(menu):
-    return [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
+    return [a.text() for a in menu.actions() if not a.isSeparator()]
 
 
-class Click:                                 # a minimal mouse event
-    def __init__(self, state=0):
-        self.state = state
+def shown(widget):
+    """Is the widget on screen (itself and everything it sits in)?"""
+    return widget.isVisible()
+
+
+def card(item):
+    """The card of an item as it is painted: texts and rectangles."""
+    return app.view.card(item)
+
+
+def colour_at(item, part):
+    """The colour painted in the middle of a part of the item's card."""
+    lay = card(item)
+    spot = lay["at"].topLeft() + lay[part].center()
+    return app.view.viewport().grab().toImage().pixelColor(spot).name()
+
+
+def clip():
+    return qt.clipboard().text()
+
+
+def set_clip(text):
+    qt.clipboard().setText(text)
 
 
 class GuiCase(unittest.TestCase):
@@ -114,7 +147,8 @@ class GuiCase(unittest.TestCase):
             app.clear_notice(key)
         app.auto_var.set(False)
         app.kind_var.set("video")
-        app._on_kind()
+        app.quality_var.set(mod.quality_label("video"))
+        app.sync_mode_options()
         app.hist_filter.set("")
         app.log_filter.set("")
         app.clear_log()
@@ -126,43 +160,45 @@ class GuiCase(unittest.TestCase):
         pump(30)
 
     def log_text(self):
-        return app.log_box.get("1.0", "end")
+        return app.log_text()
 
 
 # ------------------------------------------------------------------------------------------ the list
 
-class VirtualList(GuiCase):
-    def test_thousand_items_need_only_a_few_widgets(self):
+class LongList(GuiCase):
+    def test_thousand_items_are_one_list_that_paints_only_what_is_visible(self):
         app.items.extend(mk(i) for i in range(1000))
-        app._items_changed()
-        pump(100)
-        v = app.view
-        self.assertLessEqual(len(v.bound) + len(v.free), 20)
-        self.assertEqual(v._region[3], 1000 * mod.ROW_H - mod.CARD_GAP)
-        ys = sorted(r.y0 for r in v.bound.values())
-        self.assertTrue(all(y % mod.ROW_H == 0 for y in ys))
-        self.assertEqual(ys, sorted(set(ys)))
+        painted = []
+        real = queue.card_layout
+        with mock.patch.object(queue, "card_layout", lambda item, *a: painted.append(item) or real(item, *a)):
+            app._items_changed()
+            pump(100)
+        self.assertEqual(app.view.model().rowCount(), 1000)
+        self.assertLessEqual(len(set(painted)), 12, "only the cards in view are laid out and painted")
+        self.assertLessEqual(len(app.view.visible_items()), 10)
+        self.assertEqual(app.view.item_rect(app.items[1]).top() - app.view.item_rect(app.items[0]).top(),
+                         queue.CARD_H + queue.CARD_GAP)
 
-    def test_scrolling_rebinds_rows(self):
+    def test_scrolling_shows_other_items(self):
         app.items.extend(mk(i) for i in range(1000))
         app._items_changed()
         v = app.view
-        v.canvas.yview_moveto(1.0)
+        v.verticalScrollBar().setValue(v.verticalScrollBar().maximum())
         pump(100)
-        self.assertIsNotNone(v.row_for(app.items[-1]))
-        self.assertIsNone(v.row_for(app.items[0]))
-        self.assertTrue(v.row_for(app.items[-1]).title.cget("text").startswith("Video number 999"))
+        self.assertIn(app.items[-1], v.visible_items())
+        self.assertNotIn(app.items[0], v.visible_items())
+        self.assertTrue(card(app.items[-1])["text"]["title"].startswith("Video number 999"))
         v.scroll_to(app.items[500])
         pump(100)
-        self.assertIsNotNone(v.row_for(app.items[500]))
+        self.assertIn(app.items[500], v.visible_items())
 
     def test_five_thousand_items_are_fine_too(self):
         app.items.extend(mk(i) for i in range(5000))
         t0 = time.monotonic()
         app._items_changed()
         pump(100)
-        self.assertLess(time.monotonic() - t0, 5)
-        self.assertLessEqual(len(app.view.bound) + len(app.view.free), 20)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertLessEqual(len(app.view.visible_items()), 10)
 
     def test_many_loading_cards_do_not_freeze_the_window(self):
         app.items.extend(mod.Item(U(f"f{i}")) for i in range(200))       # 200 cards with a busy indicator
@@ -170,7 +206,7 @@ class VirtualList(GuiCase):
         pump(100)
         rounds, t0 = 0, time.monotonic()
         while time.monotonic() - t0 < 1.0:
-            root.update()
+            qt.processEvents()
             rounds += 1
         self.assertGreater(rounds, 300, f"{rounds} event-loop rounds in one second")
 
@@ -183,51 +219,42 @@ class CardLayout(GuiCase):
                 app._drop(list(app.items))
                 app.items.append(mk(1, title=title))
                 app._items_changed()
-                pump(150)
-                label = app.view.row_for(app.items[0]).title
-                text, width = label.cget("text"), label.winfo_width()
+                pump(100)
+                lay = card(app.items[0])
+                text = lay["text"]["title"]
                 self.assertTrue(text.endswith("…"), text[-12:])
-                self.assertLessEqual(app.font_title.measure(text), width)
+                self.assertLessEqual(app.view.fonts.fm["title"].horizontalAdvance(text), lay["title"].width())
 
     def test_titles_follow_the_window_width(self):
         app.items.append(mk(1, title="An extremely long video title that keeps going and going " * 4))
         app._items_changed()
-        self.addCleanup(lambda: root.geometry("920x760"))
-        root.geometry("780x560")
-        pump(300)
-        row = app.view.row_for(app.items[0])
-        self.assertLessEqual(app.font_title.measure(row.title.cget("text")), row.title.winfo_width())
-        narrow = len(row.title.cget("text"))
-        root.geometry("1200x760")
-        pump(300)
-        self.assertGreater(len(row.title.cget("text")), narrow)
+        self.addCleanup(lambda: app.resize(920, 760))
+        app.resize(780, 560)
+        pump(150)
+        narrow = len(card(app.items[0])["text"]["title"])
+        app.resize(1200, 760)
+        pump(150)
+        self.assertGreater(len(card(app.items[0])["text"]["title"]), narrow)
 
     def test_the_queue_summary_shrinks_instead_of_being_cut(self):
         states = ("downloading", "paused", "queued", "done", "failed")
         app.items.extend(mk(i, states[i % 5]) for i in range(10))
         for it in app.items:
             it.speed = "11.20MiB/s" if it.status == "downloading" else ""
-        self.addCleanup(lambda: root.geometry("920x760"))
-        shown = []
-        for size in ("1400x760", "1000x760", "780x560"):
-            root.geometry(size)
+        self.addCleanup(lambda: app.resize(920, 760))
+        seen = []
+        for size in ((1400, 760), (1000, 760), (760, 560)):
+            app.resize(*size)
             app._items_changed()
-            pump(200)
-            summary = app.tabbar.summary
+            pump(150)
+            text = app.summary.text()
             with self.subTest(size=size):
-                self.assertGreaterEqual(summary.winfo_width(), summary.winfo_reqwidth(), summary.cget("text"))
-                self.assertIn("failed", summary.cget("text"))
-            shown.append(summary.cget("text"))
-        self.assertIn("MiB/s", shown[0], "there is room for the speed in a wide window")
-        self.assertEqual([len(t) for t in shown], sorted((len(t) for t in shown), reverse=True))
-
-    def test_fonts_are_sized_in_pixels_and_match_the_theme(self):
-        body = mod.tkfont.nametofont("SunValleyBodyFont")
-        px = -int(body.cget("size"))
-        for font in (app.font_title, app.font_small, app.font_status, app.font_big):
-            self.assertLess(int(font.cget("size")), 0)
-        self.assertEqual(-int(app.font_title.cget("size")), px + 1)
-        self.assertEqual(-int(app.font_status.cget("size")), px)
+                self.assertLessEqual(app.summary.fontMetrics().horizontalAdvance(text), app.summary.width(), text)
+                self.assertIn("failed", text)
+                self.assertNotIn("…", text)
+            seen.append(text)
+        self.assertIn("MiB/s", seen[0], "there is room for the speed in a wide window")
+        self.assertEqual([len(t) for t in seen], sorted((len(t) for t in seen), reverse=True))
 
     def test_a_running_card_fits_its_fixed_height(self):
         it = mk(1, "downloading")
@@ -236,16 +263,14 @@ class CardLayout(GuiCase):
         app.items.append(it)
         app._items_changed()
         pump(100)
-        row = app.view.row_for(it)
-        card = row.geo["card"]
-        for part in ("title", "meta", "status", "primary", "more", "thumb", "strip"):
-            box = row.geo[part]
-            self.assertTrue(card[1] <= box[1] and box[3] <= card[3], f"{part} {box} leaves the card {card}")
-        self.assertLess(row.geo["status"][2], row.geo["primary"][0], "the text runs into the buttons")
-        self.assertTrue(row.badge.winfo_ismapped())
-        self.assertEqual(row.badge.cget("text"), "1:01")
-        self.assertEqual(row.strip.cget("background"), mod.COLORS["dark"]["accent"])
-        self.assertEqual(row.primary.cget("text"), "Pause")
+        lay = card(it)
+        for part in ("title", "meta", "status", "primary", "more", "thumb", "strip", "bar", "badge"):
+            self.assertTrue(lay["card"].contains(lay[part]), f"{part} {lay[part]} leaves the card {lay['card']}")
+        self.assertLess(lay["status"].right(), lay["primary"].left(), "the text runs into the buttons")
+        self.assertLess(lay["status"].bottom(), lay["bar"].top())
+        self.assertEqual(lay["badge_text"], "1:01")
+        self.assertEqual(lay["primary_text"], "Pause")
+        self.assertEqual(colour_at(it, "strip"), theme.COLORS["dark"]["accent"])
 
     def test_failed_card_explains_the_error_and_offers_retry(self):
         it = mk(1, "failed")
@@ -253,14 +278,23 @@ class CardLayout(GuiCase):
         app.items.append(it)
         app._items_changed()
         pump(100)
-        row = app.view.row_for(it)
-        self.assertIn("Age-restricted", row.status.cget("text"))
-        self.assertEqual(row.primary.cget("text"), "Retry")
-        self.assertEqual(row.strip.cget("background"), mod.COLORS["dark"]["bad"])
+        lay = card(it)
+        self.assertIn("Age-restricted", lay["full"]["status"])
+        self.assertEqual(lay["primary_text"], "Retry")
+        self.assertEqual(colour_at(it, "strip"), theme.COLORS["dark"]["bad"])
+
+    def test_the_light_theme_paints_light_cards(self):
+        it = mk(1)
+        app.items.append(it)
+        app._items_changed()
+        self.addCleanup(app.apply_theme, "dark")
+        app.apply_theme("light")
+        pump(100)
+        self.assertEqual(colour_at(it, "strip"), theme.COLORS["light"][theme.STATUS_COLOR["queued"]])
 
 
 class CardMouse(GuiCase):
-    """Clicks on the drawn cards: the buttons answer, the rest of the card selects."""
+    """Clicks on the painted cards: the buttons answer, the rest of the card selects."""
 
     def setUp(self):
         super().setUp()
@@ -268,24 +302,16 @@ class CardMouse(GuiCase):
         app.items.append(self.item)
         app._items_changed()
         pump(100)
-        self.row = app.view.row_for(self.item)
-        self.canvas = app.view.canvas
+        self.port = app.view.viewport()
 
     def at(self, part, dx=0.5, dy=0.5):
-        x0, y0, x1, y1 = self.row.geo[part]
-        return int(x0 + (x1 - x0) * dx - self.canvas.canvasx(0)), int(y0 + (y1 - y0) * dy - self.canvas.canvasy(0))
-
-    def point(self, xy):
-        self.canvas.event_generate("<Motion>", x=xy[0], y=xy[1])
-        self.canvas.update()
+        lay = card(self.item)
+        r = lay[part]
+        return lay["at"].topLeft() + QPoint(int(r.left() + r.width() * dx), int(r.top() + r.height() * dy))
 
     def press_release(self, down, up=None):
-        self.point(down)
-        self.canvas.event_generate("<ButtonPress-1>", x=down[0], y=down[1])
-        if up:
-            self.point(up)
-        self.canvas.event_generate("<ButtonRelease-1>", x=(up or down)[0], y=(up or down)[1])
-        self.canvas.update()
+        QTest.mousePress(self.port, Qt.LeftButton, Qt.NoModifier, down)
+        QTest.mouseRelease(self.port, Qt.LeftButton, Qt.NoModifier, up or down)
 
     def test_the_primary_button_acts_and_does_not_select_the_card(self):
         with mock.patch.object(app, "pause_item") as pause:
@@ -299,30 +325,72 @@ class CardMouse(GuiCase):
         pause.assert_not_called()
 
     def test_clicking_the_card_selects_it_and_the_right_button_opens_the_menu(self):
-        self.point(self.at("title"))
-        self.canvas.event_generate("<ButtonPress-1>", x=self.at("title")[0], y=self.at("title")[1])
+        from PySide6.QtGui import QContextMenuEvent
+        QTest.mouseClick(self.port, Qt.LeftButton, Qt.NoModifier, self.at("title"))
         self.assertEqual(app.selected, {self.item.id})
         with mock.patch.object(app, "card_menu") as menu:
-            xy = self.at("meta", 0.9)
-            self.point(xy)
-            self.canvas.event_generate("<Button-2>" if mod.IS_MAC else "<Button-3>", x=xy[0], y=xy[1])
+            spot = self.at("meta", 0.9)
+            qt.sendEvent(self.port, QContextMenuEvent(QContextMenuEvent.Mouse, spot, self.port.mapToGlobal(spot)))
         menu.assert_called_once()
+        self.assertIs(menu.call_args.args[0], self.item)
+
+    def test_ctrl_and_shift_clicks_extend_the_selection(self):
+        app.items.extend(mk(i) for i in range(2, 5))
+        app._items_changed()
+        pump(50)
+        first, third = app.items[0], app.items[2]
+        self.item = first
+        QTest.mouseClick(self.port, Qt.LeftButton, Qt.NoModifier, self.at("title"))
+        self.item = third
+        QTest.mouseClick(self.port, Qt.LeftButton, Qt.ShiftModifier, self.at("title"))
+        self.assertEqual(app.selected, {it.id for it in app.items[:3]})
+        QTest.mouseClick(self.port, Qt.LeftButton, Qt.ControlModifier, self.at("title"))
+        self.assertEqual(app.selected, {it.id for it in app.items[:2]})
 
     def test_the_more_button_opens_the_menu_below_itself(self):
         with mock.patch.object(app, "card_menu") as menu:
             self.press_release(self.at("more"))
-        self.assertIs(menu.call_args.kwargs["anchor"].row, self.row)
+        item, pos = menu.call_args.args
+        self.assertIs(item, self.item)
+        lay = card(self.item)
+        below = self.port.mapToGlobal(lay["at"].topLeft() + lay["more"].bottomLeft())
+        self.assertEqual((pos.x(), pos.y()), (below.x(), below.y()))
+
+    def test_a_double_click_opens_the_options(self):
+        self.item.status = "queued"
+        with mock.patch.object(app, "open_item_options") as options:
+            QTest.mouseDClick(self.port, Qt.LeftButton, Qt.NoModifier, self.at("title"))
+        options.assert_called_once_with(self.item)
+
+    def test_keys_work_on_the_list(self):
+        app.items.extend(mk(i) for i in range(2, 5))
+        app._items_changed()
+        app.view.setFocus()
+        QTest.keyClick(app.view, Qt.Key_Down)
+        QTest.keyClick(app.view, Qt.Key_Down, Qt.ShiftModifier)
+        self.assertEqual(app.selected, {it.id for it in app.items[:2]})
+        QTest.keyClick(app.view, Qt.Key_End)
+        self.assertEqual(app.selected, {app.items[-1].id})
+        QTest.keyClick(app.view, Qt.Key_Delete)
+        self.assertEqual(len(app.items), 3)
+        QTest.keyClick(app.view, Qt.Key_A, Qt.ControlModifier)
+        self.assertEqual(len(app.selected), 3)
+        QTest.keyClick(app.view, Qt.Key_Escape)
+        self.assertFalse(app.selected)
 
     def test_loading_cards_animate_their_bar(self):
         app._drop(list(app.items))
         loading = mod.Item(U("loading1"))
         app.items.append(loading)
         app._items_changed()
-        pump(200)
-        row = app.view.row_for(loading)
-        first = self.canvas.coords(row.i_busy)
+        pump(100)
+        first = app.view.phase
         pump(300)
-        self.assertNotEqual(first, self.canvas.coords(row.i_busy))
+        self.assertNotEqual(first, app.view.phase)
+        loading.status = "queued"
+        app.view.touch(loading)
+        pump(100)
+        self.assertFalse(app.view._busy.isActive(), "nothing is loading: the animation rests")
 
 
 # ----------------------------------------------------------------------------- selection and keyboard
@@ -334,22 +402,23 @@ class Selection(GuiCase):
         app._items_changed()
         pump(80)
         self.items = list(app.items)
-        self.ctrl = 0x8 if mod.IS_MAC else 0x4
 
     def ids(self, *indexes):
         return {self.items[i].id for i in indexes}
 
     def test_click_shift_and_ctrl(self):
         I = self.items
-        app.row_click(I[2], Click())
+        app.row_click(I[2])
         self.assertEqual(app.selected, self.ids(2))
-        app.row_click(I[5], Click(0x1))
+        before = app.view.viewport().grab().toImage()
+        app.row_click(I[5], shift=True)
         self.assertEqual(app.selected, self.ids(2, 3, 4, 5))
-        app.row_click(I[8], Click(self.ctrl))
+        app.row_click(I[8], toggle=True)
         self.assertEqual(app.selected, self.ids(2, 3, 4, 5, 8))
-        app.row_click(I[8], Click(self.ctrl))
+        app.row_click(I[8], toggle=True)
         self.assertEqual(app.selected, self.ids(2, 3, 4, 5))
-        self.assertEqual(app.view.row_for(I[3]).outer.cget("background"), mod.COLORS["dark"]["accent"])
+        pump(30)
+        self.assertNotEqual(before, app.view.viewport().grab().toImage(), "the selection is visible")
 
     def test_select_all_and_clear(self):
         app.select_all()
@@ -359,7 +428,7 @@ class Selection(GuiCase):
 
     def test_arrow_keys_home_and_end(self):
         I = self.items
-        app.row_click(I[0], Click())
+        app.row_click(I[0])
         app.key_move(1)
         self.assertEqual(app.selected, self.ids(1))
         app.key_move(1, extend=True)
@@ -371,7 +440,7 @@ class Selection(GuiCase):
 
     def test_move_up_and_down(self):
         I = self.items
-        app.row_click(I[4], Click())
+        app.row_click(I[4])
         app.move_selected(-1)
         self.assertEqual(app.items.index(I[4]), 3)
         self.assertIs(app.items[4], I[3])
@@ -381,8 +450,8 @@ class Selection(GuiCase):
 
     def test_delete_removes_exactly_the_selection(self):
         I = self.items
-        app.row_click(I[4], Click())
-        app.row_click(I[6], Click(0x1))
+        app.row_click(I[4])
+        app.row_click(I[6], shift=True)
         gone = app.selected_items()
         app.key_remove()
         pump(50)
@@ -394,7 +463,7 @@ class Selection(GuiCase):
     def test_enter_opens_the_options_of_the_selected_item(self):
         seen = []
         with mock.patch.object(app, "open_item_options", lambda it: seen.append(it)):
-            app.row_click(self.items[0], Click())
+            app.row_click(self.items[0])
             app.key_activate()
         self.assertEqual(seen, [self.items[0]])
 
@@ -402,11 +471,8 @@ class Selection(GuiCase):
 # ------------------------------------------------------------------------------------------ menus
 
 class Menus(GuiCase):
-    def popup(self, item, event=None, anchor=None):
-        captured = []
-        with mock.patch.object(mod.tk.Menu, "tk_popup", lambda self, x, y: captured.append(self)):
-            app.card_menu(item, event or type("E", (), {"x_root": 5, "y_root": 5})(), anchor=anchor)
-        return labels(captured[-1])
+    def popup(self, item):
+        return labels(app.build_card_menu(item))
 
     def test_failed_item_offers_retry_options_and_an_update(self):
         it = mk(1, "failed")
@@ -414,7 +480,7 @@ class Menus(GuiCase):
         app.items.append(it)
         app._items_changed()
         pump(80)
-        found = self.popup(it, anchor=app.view.row_for(it).more)
+        found = self.popup(it)
         self.assertTrue(any(x.startswith("Retry") for x in found))
         for wanted in ("Update yt-dlp, then retry", "Options …", "Remove", "Copy error message"):
             self.assertIn(wanted, found)
@@ -456,71 +522,82 @@ class Menus(GuiCase):
         for wanted in ("Retry 1", "Pause 1", "Cancel 1", "Resume 1", "Copy 3 links", "Remove 3 items"):
             self.assertIn(wanted, found)
 
-    def menu(self, label):
-        bar = app.menubar
-        for i in range(bar.index("end") + 1):
-            if bar.type(i) == "cascade" and bar.entrycget(i, "label") == label:
-                return root.nametowidget(bar.entrycget(i, "menu"))
-        self.fail(f"no {label} menu")
+    def test_a_menu_entry_does_what_it_says(self):
+        it = mk(1)
+        app.items.append(it)
+        app._items_changed()
+        menu = app.build_card_menu(it)
+        next(a for a in menu.actions() if a.text() == "Copy link").trigger()
+        self.assertEqual(clip(), it.url)
+        next(a for a in menu.actions() if a.text() == "Remove").trigger()
+        self.assertEqual(app.items, [])
 
     def test_theme_is_switched_from_the_view_menu_and_remembered(self):
         app.items.append(mk(1))
         app._items_changed()
         self.addCleanup(lambda: (app.theme_mode.set("dark"), app.set_theme_mode()))
-        view = self.menu("View")
-        for i in range(view.index("end") + 1):
-            if view.type(i) == "radiobutton" and view.entrycget(i, "label") == "Light theme":
-                view.invoke(i)
+        app.menu_actions["Light theme"].trigger()
         pump(100)
         self.assertEqual((app.theme, mod.load_settings()["theme"]), ("light", "light"))
-        waiting = mod.COLORS["light"][mod.STATUS_COLOR["queued"]]
-        self.assertEqual(app.view.row_for(app.items[0]).strip.cget("background"), waiting)
+        self.assertTrue(app.menu_actions["Light theme"].isChecked())
+        self.assertFalse(app.menu_actions["Dark theme"].isChecked())
+        self.assertEqual(colour_at(app.items[0], "strip"), theme.COLORS["light"][theme.STATUS_COLOR["queued"]])
+        self.assertEqual(app.palette().window().color().name(), theme.COLORS["light"]["bg"])
+
+    def test_the_system_theme_is_followed_while_that_is_chosen(self):
+        self.addCleanup(lambda: (app.theme_mode.set("dark"), app.set_theme_mode()))
+        with mock.patch.object(theme, "system_theme", return_value="light"):
+            app.theme_mode.set("system")
+            app.set_theme_mode()
+            self.assertEqual(app.theme, "light")
+        with mock.patch.object(theme, "system_theme", return_value="dark"):
+            app._system_theme_changed()
+            self.assertEqual(app.theme, "dark")
+            app.theme_mode.set("light")
+            app.set_theme_mode()
+            app._system_theme_changed()
+            self.assertEqual(app.theme, "light", "a fixed choice does not follow the system")
 
     def test_number_shortcuts_switch_between_queue_history_and_log(self):
-        key = "Command" if mod.IS_MAC else "Control"
-        root.focus_force()
-        root.update()
-        root.event_generate(f"<{key}-Key-2>")
-        root.update()
-        self.assertEqual(app.tabbar.current, 1)
-        root.event_generate(f"<{key}-Key-3>")
-        root.update()
-        self.assertEqual(app.tabbar.current, 2)
-        root.event_generate(f"<{key}-Key-1>")
-        root.update()
-        self.assertEqual(app.tabbar.current, 0)
+        for number, index in ((2, 1), (3, 2), (1, 0)):
+            name = ("Queue", "History", "Log")[index]
+            action = app.menu_actions[f"Show {name}"]
+            self.assertEqual(action.shortcut().toString(), f"Ctrl+{number}")
+            action.trigger()
+            self.assertEqual((app.tabbar.currentIndex(), app.stack.currentIndex()), (index, index))
 
     def test_menu_bar_has_the_queue_commands(self):
-        bar = app.menubar
-        queue = None
-        for i in range(bar.index("end") + 1):
-            if bar.type(i) == "cascade" and bar.entrycget(i, "label") == "Queue":
-                queue = root.nametowidget(bar.entrycget(i, "menu"))
-        self.assertIsNotNone(queue)
+        menus = app.menu_titles()
+        self.assertEqual(list(menus), ["File", "Queue", "View", "Tools", "Help"])
         for wanted in ("Download / resume all", "Pause all", "Cancel running", "Retry failed", "Clear finished"):
-            self.assertIn(wanted, labels(queue))
+            self.assertIn(wanted, menus["Queue"])
+        self.assertIn("Settings …", menus["View"])
+        self.assertIn("About simple-ytdlp", menus["Help"])
 
 
 # ------------------------------------------------------------------ feedback: toast, notices, screens
 
 class Feedback(GuiCase):
-    def notice_texts(self):
-        return [w.cget("text") for w in app.notice.winfo_children() if isinstance(w, mod.ttk.Label)]
+    def notice_text(self):
+        seen = app.notice_shown()
+        return seen["text"] if seen else None
 
     def test_toast_shows_and_hides_by_itself(self):
         app.toast("Hello toast", ms=200)
         pump(60)
-        self.assertTrue(app.toast_lbl.winfo_ismapped())
-        self.assertEqual(app.toast_lbl.cget("text"), "Hello toast")
+        self.assertTrue(shown(app.toast_lbl))
+        self.assertEqual(app.toast_lbl.text(), "Hello toast")
+        inside = app.stack.rect().contains(app.toast_lbl.geometry())
+        self.assertTrue(inside, "the toast sits inside the list area")
         pump(350)
-        self.assertFalse(app.toast_lbl.winfo_ismapped())
+        self.assertFalse(shown(app.toast_lbl))
 
     def test_adding_a_link_twice_says_so(self):
         app.add_urls([U("dup")])
         pump(20)
         app.add_urls([U("dup")])
         pump(30)
-        self.assertEqual(app.toast_lbl.cget("text"), "Already in the queue")
+        self.assertEqual(app.toast_lbl.text(), "Already in the queue")
         self.assertEqual(len(app.items), 1)
 
     def finished(self, url, name="f.mp4", exists=True):
@@ -539,12 +616,11 @@ class Feedback(GuiCase):
         self.assertEqual(len(app.items), 2, "the same video must not get a second card")
         self.assertEqual(app.selected, {done.id})
         app.add_urls(["https://youtu.be/dupVID00001"])
-        self.assertEqual(app.toast_lbl.cget("text"), "Already downloaded")
+        self.assertEqual(app.toast_lbl.text(), "Already downloaded")
 
     def test_the_same_video_in_another_format_is_another_download(self):
         self.finished("https://youtu.be/fmtVID00001")
         app.kind_var.set("audio")
-        app._on_kind()
         app.add_urls(["https://youtu.be/fmtVID00001"])
         self.assertEqual(len(app.items), 2)
         self.assertEqual(app.items[1].added_mode, "mp3")
@@ -563,10 +639,11 @@ class Feedback(GuiCase):
 
     def test_a_finished_download_whose_file_is_gone_is_downloaded_again(self):
         gone = self.finished("https://youtu.be/gonVID00001", exists=False)
+        app.toast("x")
         app.add_urls(["https://youtu.be/gonVID00001"])
         self.assertEqual(len(app.items), 1)
         self.assertIsNot(app.items[0], gone)
-        self.assertNotIn("Already", app.toast_lbl.cget("text"))
+        self.assertNotIn("Already", app.toast_lbl.text())
 
     def test_history_skips_a_video_that_is_still_on_disk_but_not_one_that_was_deleted(self):
         (self.out / "h.mp4").write_bytes(b"x")
@@ -574,13 +651,15 @@ class Feedback(GuiCase):
                         "mode": "video", "time": time.time()},
                        {"title": "G", "url": "https://youtu.be/hisVID00002", "path": str(self.out / "nope.mp4"),
                         "mode": "video", "time": time.time()}]
+        self.addCleanup(lambda: (setattr(app, "history", []), app.refresh_history()))
         app.arch_var.set(True)
         app.add_urls(["https://youtu.be/hisVID00001"])
         self.assertEqual(app.items, [])
-        self.assertIn("History", app.toast_lbl.cget("text"))
+        self.assertIn("History", app.toast_lbl.text())
         app.add_urls(["https://youtu.be/hisVID00002"])
         self.assertEqual(len(app.items), 1, "the file was deleted: download it again")
         app.arch_var.set(False)
+        self.addCleanup(app.arch_var.set, True)
         app.add_urls(["https://youtu.be/hisVID00001"])
         self.assertEqual(len(app.items), 2, "with the setting off it is always added")
 
@@ -591,74 +670,93 @@ class Feedback(GuiCase):
     def test_notices_by_priority(self):
         app.set_notice("update", "New version", actions=[("Release page", lambda: None)])
         pump(30)
-        self.assertTrue(app.notice.winfo_ismapped())
+        self.assertTrue(shown(app.notice))
+        self.assertEqual(app.notice_shown()["actions"], ["Release page"])
         app.set_notice("setup", "Setting up", busy=True, dismiss=False)
         pump(30)
-        self.assertEqual(self.notice_texts(), ["Setting up"])
+        self.assertEqual(self.notice_text(), "Setting up")
         app.clear_notice("setup")
         pump(30)
-        self.assertEqual(self.notice_texts(), ["New version"])
+        self.assertEqual(self.notice_text(), "New version")
         app.clear_notice("update")
         pump(30)
-        self.assertFalse(app.notice.winfo_ismapped())
+        self.assertFalse(shown(app.notice))
+
+    def test_the_buttons_of_a_notice_work_and_it_can_be_dismissed(self):
+        from PySide6.QtWidgets import QPushButton
+        pressed = []
+        app.set_notice("update", "New version", actions=[("Go", lambda: pressed.append(1))])
+        pump(30)
+        buttons = {b.text() or b.accessibleName(): b for b in app.notice.findChildren(QPushButton)}
+        buttons["Go"].click()
+        self.assertEqual(pressed, [1])
+        buttons["✕"].click()
+        pump(30)
+        self.assertNotIn("update", app.notices)
+        self.assertFalse(shown(app.notice))
 
     def test_empty_list_shows_the_welcome_screen(self):
         pump(50)
-        self.assertTrue(app.empty.winfo_ismapped())
-        self.assertEqual(app.empty_title.cget("text"), "Paste a link to get started")
+        self.assertIs(app.queue_pages.currentWidget(), app.empty)
+        self.assertEqual(app.empty_title.text(), "Paste a link to get started")
         app.items.append(mk(1))
         app._items_changed()
         pump(50)
-        self.assertFalse(app.empty.winfo_ismapped())
+        self.assertIs(app.queue_pages.currentWidget(), app.view)
 
     def test_first_start_and_failed_setup_screens(self):
         with mock.patch.object(mod, "find_ytdlp", lambda: None):
             app.set_tools_busy(True, "Setting up: downloading yt-dlp (first start only) …")
             pump(50)
-            self.assertEqual(app.empty_title.cget("text"), "Setting up …")
-            self.assertTrue(app.empty_bar.winfo_ismapped())
-            self.assertFalse(app.notice.winfo_ismapped(), "the bar would repeat what the big screen says")
+            self.assertEqual(app.empty_title.text(), "Setting up …")
+            self.assertTrue(shown(app.empty_bar))
+            self.assertFalse(shown(app.empty_actions))
+            self.assertFalse(shown(app.notice), "the bar would repeat what the big screen says")
             app.items.append(mk(1))
             app._items_changed()
             pump(50)
-            self.assertEqual(str(app.start_btn.cget("state")), "disabled")
-            self.assertTrue(app.notice.winfo_ismapped(), "with links in the list the bar is the only hint")
+            self.assertFalse(app.start_btn.isEnabled())
+            self.assertTrue(shown(app.notice), "with links in the list the bar is the only hint")
             app._drop(list(app.items))
             app._items_changed()
             app.set_tools_busy(False)
             app.setup_error = "Could not download yt-dlp."
             app._update_empty()
             pump(50)
-            self.assertEqual(app.empty_title.cget("text"), "Setup did not finish")
-            self.assertTrue(app.empty_retry.winfo_ismapped())
+            self.assertEqual(app.empty_title.text(), "Setup did not finish")
+            self.assertTrue(shown(app.empty_retry))
+            self.assertFalse(shown(app.empty_bar))
             app.setup_error = ""
         app._update_empty()
+        self.assertTrue(shown(app.empty_actions))
 
     def test_footer_buttons_appear_when_they_make_sense(self):
         pump(30)
-        self.assertFalse(app.clear_btn.winfo_ismapped())
-        self.assertFalse(app.stop_btn.winfo_ismapped())
+        self.assertFalse(shown(app.clear_btn))
+        self.assertFalse(shown(app.stop_btn))
         app.items.extend([mk(1, "done"), mk(2)])
         app._items_changed()
         pump(50)
-        self.assertTrue(app.clear_btn.winfo_ismapped())
-        self.assertEqual(app.start_btn.cget("text"), "Download all (1)")
-        app.clear_finished()
+        self.assertTrue(shown(app.clear_btn))
+        self.assertEqual(app.start_btn.text(), "Download all (1)")
+        app.clear_btn.click()
         pump(30)
         self.assertEqual([it.status for it in app.items], ["queued"])
 
-    def test_tab_order_follows_the_visual_order_of_the_footer(self):
+    def test_tab_order_follows_the_visual_order(self):
         app.items.extend([mk(1, "done"), mk(2), mk(3, "downloading")])
         app._items_changed()
         pump(50)
         order, w = [], app.url_entry
-        for _ in range(60):
-            w = w.tk_focusNext()
-            if w is None or w == app.url_entry:
+        for _ in range(200):
+            w = w.nextInFocusChain()
+            if w is app.url_entry:
                 break
             order.append(w)
-        self.assertLess(order.index(app.clear_btn), order.index(app.stop_btn))
-        self.assertLess(order.index(app.stop_btn), order.index(app.start_btn))
+        wanted = [app.paste_btn, app.add_btn, app.quality_combo, app.settings_btn, app.view, app.folder_btn,
+                  app.clear_btn, app.stop_btn, app.start_btn]
+        places = [order.index(w) for w in wanted]
+        self.assertEqual(places, sorted(places))
 
     def test_window_title_shows_the_overall_progress(self):
         a, b = mk(1, "done"), mk(2, "downloading")
@@ -667,10 +765,23 @@ class Feedback(GuiCase):
         app.batch_ids, app.running = {a.id, b.id}, True
         app._items_changed()
         pump(30)
-        self.assertTrue(root.title().startswith("75%"), root.title())
+        self.assertTrue(app.windowTitle().startswith("75%"), app.windowTitle())
         app.running = False
         app._update_title()
-        self.assertEqual(root.title(), app.base_title)
+        self.assertEqual(app.windowTitle(), app.base_title)
+
+    def test_the_folder_button_names_the_folder_and_offers_recent_ones(self):
+        other = gs.scratch_dir("other-")
+        first = app.out_var.get()
+        app.set_out_dir(str(other))
+        self.assertIn(other.name[-8:], app.folder_btn.text())
+        app._fill_folder_menu()
+        entries = labels(app.folder_menu)
+        self.assertEqual(entries[:2], ["Change folder …", "Open folder"])
+        self.assertTrue(any(Path(first).name in e for e in entries[2:]), entries)
+        with mock.patch.object(app, "pick_folder", return_value=first):
+            app.folder_menu.actions()[0].trigger()
+        self.assertEqual(app.out_var.get(), first)
 
 
 class QueueExtras(GuiCase):
@@ -689,10 +800,9 @@ class QueueExtras(GuiCase):
 
     def test_the_queue_can_be_started_at_a_set_time(self):
         it = add(U("later"))
-        with mock.patch.object(mod.simpledialog, "askstring", return_value="03:15"):
+        with mock.patch.object(app, "ask_text", return_value="03:15"):
             app.schedule_start()
-        self.assertIn("03:15", " ".join(w.cget("text") for w in app.notice.winfo_children()
-                                        if isinstance(w, mod.ttk.Label)))
+        self.assertIn("03:15", app.notice_shown()["text"])
         self.assertEqual(it.status, "queued")
         app.start_at = time.time() - 1                       # the time has come
         app._schedule_tick()
@@ -700,20 +810,25 @@ class QueueExtras(GuiCase):
         self.assertTrue(wait(lambda: it.status == "done", 30), it.status)
 
     def test_a_bad_time_is_refused(self):
-        with mock.patch.object(mod.simpledialog, "askstring", return_value="25:99"):
+        with mock.patch.object(app, "ask_text", return_value="25:99"):
             app.schedule_start()
         self.assertIsNone(app.start_at)
+        self.assertIn("02:30", app.toast_lbl.text())
 
     def test_sleep_or_shutdown_follows_the_queue_after_a_countdown(self):
         it = add(U("power1"))
         app.after_var.set("shutdown")
+        self.assertTrue(app.menu_actions["Shut the computer down"].isChecked())
+        app._power_win = None
         started = []
         with mock.patch.object(app, "_run_power", lambda kind: started.append(kind)):
             app.start_all()
             self.assertTrue(wait(lambda: it.status == "done" and app._power_win is not None, 30))
             self.assertEqual(app.after_var.get(), "none", "the choice is used up")
+            self.assertTrue(app.menu_actions["Do nothing"].isChecked())
             self.assertEqual(started, [], "there is a countdown first")
-            app._power_win.destroy()                         # Cancel
+            self.assertIn("Shutting down in", app._power_win.label.text())
+            app._power_win.reject()                          # Cancel
             pump(1300)
             self.assertEqual(started, [])
             app.power_countdown("sleep", seconds=1)          # left alone, it goes through
@@ -732,10 +847,32 @@ class QueueExtras(GuiCase):
 
 class DropAndItemOptions(GuiCase):
     def test_dropping_links_adds_them_and_dropping_nothing_says_so(self):
-        self.assertEqual(app.on_drop("https://x.test/watch?v=dropped1 https://x.test/watch?v=dropped2"), "copy")
+        app.on_drop("https://x.test/watch?v=dropped1 https://x.test/watch?v=dropped2")
         self.assertEqual(len(app.items), 2)
         app.on_drop("nothing useful")
-        self.assertIn("No link", app.toast_lbl.cget("text"))
+        self.assertIn("No link", app.toast_lbl.text())
+
+    def test_a_real_drop_of_links_and_files(self):
+        from PySide6.QtCore import QMimeData, QPointF, QUrl
+        from PySide6.QtGui import QDragEnterEvent, QDropEvent
+        listing = self.out / "list.txt"
+        listing.write_text("https://x.test/watch?v=fromfile1\n", encoding="utf-8")
+        for urls, text, count in (([QUrl("https://x.test/watch?v=dragged1")], "", 1),
+                                  ([QUrl.fromLocalFile(str(listing))], "", 2),
+                                  ([], "see https://x.test/watch?v=astext1", 3)):
+            data = QMimeData()
+            if urls:
+                data.setUrls(urls)
+            if text:
+                data.setText(text)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)        # Qt offers no other constructor
+                enter = QDragEnterEvent(QPoint(50, 50), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+            app.dragEnterEvent(enter)
+            self.assertTrue(enter.isAccepted())
+            app.dropEvent(QDropEvent(QPointF(50, 50), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier))
+            self.assertEqual(len(app.items), count)
+        self.assertEqual([it.url.rsplit("=", 1)[1] for it in app.items], ["dragged1", "fromfile1", "astext1"])
 
     def test_live_cards_show_a_live_badge(self):
         live = mk(1)
@@ -743,17 +880,17 @@ class DropAndItemOptions(GuiCase):
         app.items.append(live)
         app._items_changed()
         pump(100)
-        row = app.view.row_for(live)
-        self.assertEqual(row.badge.cget("text"), "LIVE")
-        self.assertIn("live stream", row.status.cget("text"))
+        lay = card(live)
+        self.assertEqual(lay["badge_text"], "LIVE")
+        self.assertIn("live stream", lay["full"]["status"])
 
     def test_item_subtitles_and_apply_to_all_waiting(self):
         a, b = add(U("subA")), add(U("subB"))
         b.overrides["name"] = "%(title)s [Up to 720p]"
-        dialog = mod.ItemDialog(app, a)
-        self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+        dialog = dialogs.ItemDialog(app, a)
+        self.addCleanup(dialog.close)
         dialog.subs_choice.set("Yes")
-        dialog.accept(all_waiting=True)
+        dialog.apply(all_waiting=True)
         self.assertIs(a.overrides["subs"], True)
         self.assertIs(b.overrides["subs"], True, "copied to the waiting item")
         self.assertEqual(b.overrides["name"], "%(title)s [Up to 720p]", "its own file name stays")
@@ -766,6 +903,19 @@ class DropAndItemOptions(GuiCase):
         app.start_all()
         self.assertTrue(wait(lambda: any("-o" in c for c in calls()), 15))
         self.assertIn("--write-subs", [c for c in calls() if "-o" in c][0])
+
+    def test_the_playlist_window_lets_you_choose(self):
+        entries = [{"url": U(f"pl{i}"), "title": f"Entry {i}", "duration": 60} for i in range(4)]
+        dialog = dialogs.PlaylistDialog(app, "My list", entries)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.checked(), [True] * 4)
+        dialog.set_all(False)
+        self.assertFalse(dialog.add_btn.isEnabled(), "nothing chosen, nothing to add")
+        dialog.set_checked(1, True)
+        dialog.set_checked(3, True)
+        self.assertIn("2", dialog.add_btn.text())
+        dialog.choose()
+        self.assertEqual([e["title"] for e in dialog.result], ["Entry 1", "Entry 3"])
 
 
 class BrowserExtension(GuiCase):
@@ -784,7 +934,7 @@ class BrowserExtension(GuiCase):
             self.questions.append(message)
             return self.answer
 
-        patch = mock.patch.object(mod.messagebox, "askyesno", ask)
+        patch = mock.patch.object(app, "ask", ask)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -816,6 +966,7 @@ class BrowserExtension(GuiCase):
         self.post("/v1/add", {"urls": [U("second")]})
         self.assertEqual(len(self.questions), 1, "asked only once")
         self.assertEqual(len(app.items), 2)
+        pump(30)
         self.assertIn("Browser extension", self.log_text())
 
     def test_denying_adds_nothing(self):
@@ -868,26 +1019,16 @@ class BrowserExtension(GuiCase):
         self.assertEqual(len(self.questions), 1)
 
     def test_settings_dialog_has_the_switch(self):
-        dialog = mod.SettingsDialog(app)
-        self.addCleanup(lambda: dialog.winfo_exists() and dialog.close())
-        texts = []
-
-        def walk(w):
-            for c in w.winfo_children():
-                try:
-                    texts.append(c.cget("text"))
-                except Exception:
-                    pass
-                walk(c)
-        walk(dialog)
-        self.assertIn("Browser extension", texts)
-        self.assertIn("Accept links from it", texts)
+        dialog = dialogs.SettingsDialog(app)
+        self.addCleanup(dialog.close)
+        texts = dialog.texts()
+        self.assertIn("Accept links from the browser extension", texts)
         self.assertIn("Forget paired browsers", texts)
 
 
 class Responsiveness(GuiCase):
-    """The window must not freeze: the clipboard is read off the Tk thread on a Mac (the pasteboard can take seconds)
-    and never while the watcher is off; freezes are noted in the Log."""
+    """The window must not freeze: the clipboard is read off the window's thread on a Mac (the pasteboard can take
+    seconds) and never while the watcher is off; freezes are noted in the Log."""
 
     def setUp(self):
         super().setUp()
@@ -895,7 +1036,6 @@ class Responsiveness(GuiCase):
         app.watch_last = None
         app.last_clip = ""
         app.url_var.set("")
-        app._placeholder(True)
         self.pasteboard = {"text": "", "delay": 0.0, "calls": 0}
         real_run = mod.subprocess.run
 
@@ -915,14 +1055,14 @@ class Responsiveness(GuiCase):
 
     def test_a_disabled_watcher_never_touches_the_clipboard(self):
         app.clip_watch_var.set(False)
-        with mock.patch.object(app, "_clipboard", side_effect=AssertionError("read the clipboard on the Tk thread")):
+        with mock.patch.object(app, "_clipboard", side_effect=AssertionError("read the clipboard on the window's thread")):
             pump(2300)
         self.assertEqual(self.pasteboard["calls"], 0)
 
     def test_the_watcher_reads_through_a_helper_and_adds_only_new_links(self):
         self.pasteboard["text"] = U("mac_before")
         app.clip_watch_var.set(True)
-        with mock.patch.object(app, "_clipboard", side_effect=AssertionError("read on the Tk thread")):
+        with mock.patch.object(app, "_clipboard", side_effect=AssertionError("read on the window's thread")):
             pump(2300)
             self.assertFalse(any("mac_before" in i.url for i in app.items), "what was there before is not new")
             self.pasteboard["text"] = U("mac_new")
@@ -930,17 +1070,16 @@ class Responsiveness(GuiCase):
         self.assertGreater(self.pasteboard["calls"], 1)
 
     def test_a_slow_pasteboard_does_not_freeze_the_window(self):
+        from PySide6.QtCore import QTimer
         self.pasteboard.update(text=U("slow"), delay=2.0)
         beats = []
-        start = time.monotonic()
-
-        def tick():
-            beats.append(time.monotonic())
-            if time.monotonic() - start < 1.8:
-                root.after(50, tick)
+        timer = QTimer(app)
+        timer.timeout.connect(lambda: beats.append(time.monotonic()))
+        self.addCleanup(timer.stop)
         app.clip_watch_var.set(True)
-        root.after(0, tick)
+        timer.start(50)
         pump(2000)
+        timer.stop()
         gaps = [b - a for a, b in zip(beats, beats[1:])]
         self.assertGreater(len(beats), 15)
         self.assertLess(max(gaps), 0.4, "the window stood still while the pasteboard was slow")
@@ -948,16 +1087,19 @@ class Responsiveness(GuiCase):
 
     def test_coming_back_to_the_window_offers_a_new_link(self):
         self.pasteboard["text"] = U("offered")
-        app._on_focus(mock.Mock(widget=root))
+        app.on_focus()
         self.assertTrue(wait(lambda: app.url_var.get() == U("offered"), 5))
+        self.assertEqual(app.url_entry.text(), U("offered"))
+        self.assertEqual(app.url_entry.selectedText(), U("offered"), "typing replaces the offer")
 
     def test_a_freeze_is_noted_in_the_log_with_its_place(self):
+        from PySide6.QtCore import QTimer
         app.STALL_SECONDS = 0.5
         self.addCleanup(setattr, app, "STALL_SECONDS", type(app).STALL_SECONDS)
 
         def block_the_window_for_a_moment():
             time.sleep(1.4)
-        root.after(0, block_the_window_for_a_moment)
+        QTimer.singleShot(0, block_the_window_for_a_moment)
         self.assertTrue(wait(lambda: "did not answer" in self.log_text(), 8), self.log_text())
         text = self.log_text()
         self.assertIn("block_the_window_for_a_moment", text)
@@ -1003,28 +1145,41 @@ class Background(GuiCase):
         app.clear_notice("background")
 
     def close_with(self, choice):
+        """Press the window's close button: (quit, hide, minimize) as mocks."""
+        from PySide6.QtGui import QCloseEvent
         app.close_var.set(choice)
-        with mock.patch.object(app, "on_close") as quit_, mock.patch.object(root, "withdraw") as withdraw, \
-                mock.patch.object(root, "iconify") as iconify:
-            app.on_window_close()
-        return quit_, withdraw, iconify
+        with mock.patch.object(app, "on_close") as quit_, mock.patch.object(app, "hide") as hide, \
+                mock.patch.object(app, "showMinimized") as minimize:
+            event = QCloseEvent()
+            app.closeEvent(event)
+            self.assertFalse(event.isAccepted(), "the window decides itself what closing means")
+        return quit_, hide, minimize
 
     def test_the_close_button_keeps_the_program_running_when_chosen(self):
-        quit_, withdraw, iconify = self.close_with("background")
+        quit_, hide, minimize = self.close_with("background")
         quit_.assert_not_called()
-        self.assertEqual(withdraw.call_count + iconify.call_count, 1, "the window goes out of sight")
+        hide.assert_called_once()
+        minimize.assert_not_called()
+
+    def test_without_a_tray_a_linux_window_is_minimized_instead(self):
+        app.tray = None
+        with mock.patch.object(win, "IS_MAC", False), mock.patch.object(win.os, "name", "posix"):
+            quit_, hide, minimize = self.close_with("background")
+        quit_.assert_not_called()
+        hide.assert_not_called()
+        minimize.assert_called_once()
 
     def test_the_close_button_quits_when_chosen(self):
-        quit_, withdraw, iconify = self.close_with("quit")
+        quit_, hide, minimize = self.close_with("quit")
         quit_.assert_called_once()
-        withdraw.assert_not_called()
-        iconify.assert_not_called()
+        hide.assert_not_called()
+        minimize.assert_not_called()
 
     def test_without_a_way_back_the_window_is_not_hidden(self):
         with mock.patch.object(app, "_can_hide", return_value=False):
-            quit_, withdraw, iconify = self.close_with("background")
+            quit_, hide, minimize = self.close_with("background")
         quit_.assert_called_once()
-        withdraw.assert_not_called()
+        hide.assert_not_called()
 
     def test_the_tray_explains_itself_once(self):
         app.cfg.pop("background_hint", None)
@@ -1033,20 +1188,52 @@ class Background(GuiCase):
         self.assertEqual(len(self.tray.notes), 1)
         self.assertIn("keeps running", self.tray.notes[0])
 
-    def test_showing_the_window_brings_it_back(self):
-        with mock.patch.object(root, "deiconify") as deiconify, mock.patch.object(root, "lift") as lift:
-            app.show_window()
-        deiconify.assert_called_once()
-        lift.assert_called_once()
+    def test_hiding_and_showing_the_real_window(self):
+        app.hide_window(quietly=True)
+        self.assertTrue(app.out_of_sight())
+        app.show_window()
+        pump(30)
+        self.assertFalse(app.out_of_sight())
+        self.assertTrue(app.isVisible())
 
     def test_quit_from_the_tray_shows_the_window_for_the_question_and_quits(self):
+        app.items.append(mk(1, "downloading"))
         with mock.patch.object(app, "on_close") as quit_, mock.patch.object(app, "show_window") as show:
             app.quit_from_tray()
         show.assert_called_once()
         quit_.assert_called_once()
 
+    def test_quitting_asks_while_downloads_run_and_saves_them_as_paused(self):
+        running = mk(1, "downloading")
+        app.items.append(running)
+        app._items_changed()
+        with mock.patch.object(app, "ask", return_value=False) as ask:
+            app.on_close()
+            ask.assert_called_once()
+            self.assertFalse(app._closing)
+            self.assertEqual(running.status, "downloading")
+        saved = (app.bridge, app.instance)
+        app.bridge = None
+        try:
+            with mock.patch.object(app, "ask", return_value=True), mock.patch.object(app, "hide") as hide, \
+                    mock.patch.object(win.QTimer, "singleShot") as later:
+                app.on_close()
+            hide.assert_called_once()
+            later.assert_called_once()
+            self.assertEqual(mod.load_queue()[0]["status"], "paused")
+            self.assertFalse(mod.load_queue()[0]["interrupted"], "a clean stop needs no repair")
+            self.assertTrue(running.stop.is_set())
+        finally:
+            app._closing = app._quitting = False              # the shared window lives on for the other tests
+            app.bridge = saved[0]
+            app._start_stall_watch()
+            self.tray.icon = object()
+
     def test_start_with_the_computer_writes_and_removes_the_entry(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("writes the real login entry on this system")
         entry = self.config / "autostart" / "simple-ytdlp.desktop"
+        app.login_var.set(False)
         app.login_var.set(True)
         self.assertTrue(entry.exists())
         self.assertIn("--background", entry.read_text())
@@ -1056,15 +1243,18 @@ class Background(GuiCase):
         self.assertIs(mod.load_settings()["launch_at_login"], False)
 
     def test_a_refusal_from_the_system_puts_the_switch_back(self):
-        app.login_var.set(False)
+        with mock.patch.object(mod, "set_autostart", return_value=True):
+            app.login_var.set(False)
         with mock.patch.object(mod, "set_autostart", return_value=False):
             app.login_var.set(True)
         self.assertIs(app.login_var.get(), False)
-        self.assertIn("did not allow", app.toast_lbl.cget("text"))
+        self.assertIn("did not allow", app.toast_lbl.text())
 
     def test_the_first_start_of_an_installed_program_turns_it_on_once_with_a_note(self):
         app.cfg.pop("launch_at_login", None)
+        app._login_busy = True
         app.login_var.set(True)
+        app._login_busy = False
         with mock.patch.object(mod.sys, "frozen", True, create=True), \
                 mock.patch.object(mod, "set_autostart", return_value=True) as register:
             app._sync_login()
@@ -1081,19 +1271,21 @@ class Background(GuiCase):
 
     def test_a_moved_program_is_registered_again_at_the_next_start(self):
         app.cfg["launch_at_login"] = True
+        app._login_busy = True
         app.login_var.set(True)
+        app._login_busy = False
         with mock.patch.object(mod, "set_autostart", return_value=True) as register:
             app._sync_login()
         register.assert_called_once_with(True)
         self.assertNotIn("background", app.notices, "no note the second time")
 
     def test_started_at_login_the_window_stays_out_of_sight(self):
-        with mock.patch.object(app, "hide_window") as hide:
-            app._setup_background(True, use_tray=False)
-        hide.assert_called_once_with(quietly=True)
-        with mock.patch.object(app, "hide_window") as hide:
-            app._setup_background(False, use_tray=False)
-        hide.assert_not_called()
+        with mock.patch.object(app, "hide_window") as hide, mock.patch.object(app, "_sync_login"):
+            app._setup_background(True, False)
+            hide.assert_called_once_with(quietly=True)
+        with mock.patch.object(app, "hide_window") as hide, mock.patch.object(app, "_sync_login"):
+            app._setup_background(False, False)
+            hide.assert_not_called()
 
     def test_the_tray_shows_the_progress_in_its_tooltip(self):
         item = mk(1, status="downloading")
@@ -1108,7 +1300,7 @@ class Background(GuiCase):
 
         def run():
             box["result"] = app._bridge_add([U("hidden_add")], "")
-        with mock.patch.object(root, "state", return_value="withdrawn"):
+        with mock.patch.object(app, "out_of_sight", return_value=True):
             thread = threading.Thread(target=run)
             thread.start()
             self.assertTrue(wait(lambda: "result" in box, 10))
@@ -1116,61 +1308,112 @@ class Background(GuiCase):
         self.assertEqual(box["result"]["added"], 1)
         self.assertEqual(self.tray.notes, ["Added to the download list"])
 
-    def test_the_command_line_flag_starts_the_window_out_of_sight(self):
-        with mock.patch.object(mod, "run_gui", return_value=0) as run:
-            mod.main(["--background"])
-            mod.main(["--gui"])
-        self.assertEqual([c.kwargs for c in run.call_args_list], [{"background": True}, {"background": False}])
+    def test_the_done_message_goes_through_the_tray_when_there_is_one(self):
+        with mock.patch.object(win.subprocess, "Popen") as popen:
+            app.notify("Done: 3 succeeded")
+        self.assertEqual(self.tray.notes, ["Done: 3 succeeded"])
+        popen.assert_not_called()
 
-    def test_settings_scroll_when_the_screen_is_too_small(self):
-        with mock.patch.object(mod.tk.Misc, "winfo_screenheight", return_value=600):
-            dialog = mod.SettingsDialog(app)
-        self.addCleanup(lambda: dialog.winfo_exists() and dialog.close())
-        dialog.update()
-        self.assertTrue(dialog.scrollbar.winfo_ismapped())
-        self.assertLessEqual(dialog.winfo_height(), 600)
+    def test_the_command_line_flag_starts_the_window_out_of_sight(self):
+        with mock.patch.object(cli, "run_gui", return_value=0) as run:
+            cli.main(["--background"])
+            cli.main(["--gui"])
+            cli.main([])
+        self.assertEqual([c.kwargs for c in run.call_args_list],
+                         [{"background": True}, {"background": False}, {"background": False}])
+
+    def test_the_real_tray_icon_has_open_and_quit(self):
+        calls_ = []
+        window = mock.Mock(wraps=None, show_window=lambda: calls_.append("show"),
+                           quit_from_tray=lambda: calls_.append("quit"))
+        with mock.patch.object(win.QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            self.assertFalse(win.Tray(window).start())
+        tray = win.Tray(app)
+        with mock.patch.object(win.QSystemTrayIcon, "isSystemTrayAvailable", return_value=True), \
+                mock.patch.object(app, "show_window", lambda: calls_.append("show")), \
+                mock.patch.object(app, "quit_from_tray", lambda: calls_.append("quit")):
+            self.assertTrue(tray.start())
+            self.addCleanup(tray.stop)
+            self.assertEqual(labels(tray.menu), ["Open simple-ytdlp", "Quit"])
+            self.assertFalse(tray.icon.icon().isNull())
+            tray._activated(win.QSystemTrayIcon.Trigger)
+        self.assertEqual(calls_, ["show"] if not win.IS_MAC else [], "a click opens the window (a Mac shows the menu)")
+        tray.set_title("42%")
+        self.assertEqual(tray.icon.toolTip(), "42%")
+        tray.notify("hello")                                   # must not raise where messages are not supported
+        tray.stop()
+        self.assertIsNone(tray.icon)
+        tray.set_title("x")
+        tray.notify("x")
 
     def test_settings_offer_both_choices(self):
-        dialog = mod.SettingsDialog(app)
-        self.addCleanup(lambda: dialog.winfo_exists() and dialog.close())
-        texts = []
-
-        def walk(w):
-            for c in w.winfo_children():
-                try:
-                    texts.append(c.cget("text"))
-                except Exception:
-                    pass
-                walk(c)
-        walk(dialog)
+        dialog = dialogs.SettingsDialog(app)
+        self.addCleanup(dialog.close)
+        texts = dialog.texts()
         for wanted in ("Start with the computer", "When I close the window", "Quit the app"):
             self.assertIn(wanted, texts)
         self.assertTrue(any(t.startswith("Keep running in the") for t in texts))
+        dialog.show()
         app.close_var.set("quit")
         dialog.close()
         self.assertEqual(mod.load_settings()["close_action"], "quit")
 
+    def test_settings_fit_a_small_screen(self):
+        dialog = dialogs.SettingsDialog(app)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        pump(50)
+        for i in range(dialog.nav.count()):
+            dialog.nav.setCurrentRow(i)
+            pump(20)
+            self.assertEqual(dialog.stack.currentIndex(), i)
+        self.assertLessEqual(dialog.height(), 600)
+        self.assertLessEqual(dialog.width(), 900)
+
 
 class HistoryAndLog(GuiCase):
-    def test_history_list_and_search(self):
+    def fill(self):
         t = time.localtime()
         midnight = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
         app.history = [{"title": title, "url": U(i), "path": f"/nope/{i}.mp4", "mode": mode, "time": when}
                        for i, (title, mode, when) in enumerate([("Gamma talk", "video", midnight - 86400 * 10),
                                                                 ("Beta clip", "video1080", midnight - 3600),
                                                                 ("Alpha song", "mp3", time.time())])]
+        self.addCleanup(lambda: (setattr(app, "history", []), app.refresh_history()))
         app.refresh_history()
         pump(30)
-        self.assertEqual(len(app.hist.get_children()), 3)
-        rows = [app.hist.item(i, "values") for i in app.hist.get_children()]      # newest first
+
+    def test_history_list_and_search(self):
+        self.fill()
+        rows = app.history_rows()                                                 # newest first
+        self.assertEqual(len(rows), 3)
         self.assertEqual([r[1] for r in rows], ["Audio · MP3", "Video · Up to 1080p", "Video · Best quality"])
         self.assertTrue(rows[0][2].startswith("Today") and rows[1][2].startswith("Yesterday"), rows)
         self.assertRegex(rows[2][2], r"^\d{4}-\d{2}-\d{2}$")
         self.assertTrue(all(r[3] == "missing" for r in rows), "files that do not exist are marked")
         app.hist_filter.set("beta")
         pump(30)
-        self.assertEqual(len(app.hist.get_children()), 1)
-        self.assertIn("of 3", app.hist_count.cget("text"))
+        self.assertEqual(len(app.history_rows()), 1)
+        self.assertIn("of 3", app.hist_count.text())
+
+    def test_history_actions_work_on_the_selected_rows(self):
+        self.fill()
+        app.select_history([0, 1])
+        self.assertEqual(labels(app.build_hist_menu())[:2], ["Open file", "Show in folder"])
+        app.hist_copy()
+        self.assertEqual(clip(), f"{U(2)}\n{U(1)}")
+        app.hist_open()
+        self.assertIn("no longer", app.toast_lbl.text())
+        app.select_history([2])
+        app.hist_again()
+        self.assertEqual([it.url for it in app.items], [U(0)])
+        self.assertEqual(app.tabbar.currentIndex(), 0, "the queue comes to the front")
+        app.select_history([0])
+        app.hist_remove()
+        self.assertEqual([h["title"] for h in app.history], ["Gamma talk", "Beta clip"])
+        with mock.patch.object(app, "ask", return_value=True):
+            app.hist_clear()
+        self.assertEqual((app.history, app.history_rows(), mod.load_history()), ([], [], []))
 
     def test_log_filter_copy_and_clear(self):
         for i in range(30):
@@ -1178,16 +1421,25 @@ class HistoryAndLog(GuiCase):
         pump(120)
         app.log_filter.set("error")
         pump(50)
-        shown = self.log_text()
-        self.assertIn("boom", shown)
-        self.assertEqual(shown.strip().count("\n"), 0)
+        seen = self.log_text()
+        self.assertIn("boom", seen)
+        self.assertEqual(seen.strip().count("\n"), 0)
         app.log_filter.set("")
         pump(50)
         self.assertGreaterEqual(self.log_text().count("line "), 30)
         app.copy_log()
-        self.assertIn("ERROR boom", root.clipboard_get())
+        self.assertIn("ERROR boom", clip())
         app.clear_log()
         self.assertEqual(self.log_text().strip(), "")
+
+    def test_the_log_keeps_a_limited_number_of_lines(self):
+        for i in range(3200):
+            app.log(f"row {i}")
+        pump(300)
+        self.assertEqual(len(app.log_lines), 3000)
+        self.assertLessEqual(app.log_box.blockCount(), 3000)
+        self.assertIn("row 3199", self.log_text())
+        self.assertNotIn("row 100\n", self.log_text())
 
 
 # ------------------------------------------------------------------------------------- downloads
@@ -1199,16 +1451,30 @@ class Downloads(GuiCase):
         self.assertEqual(it.uploader, "Rick Astley")
         self.assertEqual(it.duration, 213)
         self.assertTrue(wait(lambda: it.thumb is not None, 10), "thumbnail was not loaded")
-        self.assertIn("(1)", app.start_btn.cget("text"))
+        self.assertIn("(1)", app.start_btn.text())
 
     def test_pasting_adds_every_link_once(self):
-        root.clipboard_clear()
-        root.clipboard_append(f"look: {U('a')} and {U('b')}\n{U('a')}")
-        self.assertEqual(app._on_entry_paste(None), "break")
+        set_clip(f"look: {U('a')} and {U('b')}\n{U('a')}")
+        app.url_entry.setFocus()
+        QTest.keySequence(app.url_entry, win.QKeySequence(win.QKeySequence.Paste))
         self.assertEqual(len(app.items), 2)
-        root.clipboard_clear()
-        root.clipboard_append("just some text")
-        self.assertIsNone(app._on_entry_paste(None))
+        self.assertEqual(app.url_entry.text(), "", "the links went to the queue, not into the field")
+        set_clip("just some text")
+        QTest.keySequence(app.url_entry, win.QKeySequence(win.QKeySequence.Paste))
+        self.assertEqual(app.url_entry.text(), "just some text")
+        self.assertEqual(len(app.items), 2)
+        app.url_var.set("")
+
+    def test_typing_a_link_and_pressing_enter_adds_it(self):
+        app.url_entry.setFocus()
+        QTest.keyClicks(app.url_entry, U("typed"))
+        QTest.keyClick(app.url_entry, Qt.Key_Return)
+        self.assertEqual([it.url for it in app.items], [U("typed")])
+        self.assertEqual(app.url_var.get(), "")
+        QTest.keyClicks(app.url_entry, "not a link")
+        app.add_btn.click()
+        self.assertIn("does not look like a link", app.toast_lbl.text())
+        app.url_var.set("")
 
     def test_unreadable_link_is_still_queued(self):
         it = add(U("bad_link"))
@@ -1222,15 +1488,14 @@ class Downloads(GuiCase):
         self.assertEqual(it.pct, 100)
         self.assertEqual(mod.load_history()[-1]["url"], U("video1"))
         pump(50)
-        self.assertIn("1 done", app.tabbar.summary.cget("text"))
-        self.assertTrue(app.clear_btn.winfo_ismapped())
+        self.assertIn("1 done", app.summary.text())
+        self.assertTrue(shown(app.clear_btn))
         self.assertFalse(app.running)
 
     def test_audio_mode(self):
         app.kind_var.set("audio")
-        app._on_kind()
         self.assertEqual(app.mode_key(), "mp3")
-        self.assertEqual(str(app.also_combo.cget("state")), "disabled")
+        self.assertEqual(app.also_combo.isEnabled(), False)
         it = add(U("audio1"))
         app.start_all()
         self.assertTrue(wait(lambda: it.status == "done", 30), it.status)
@@ -1258,7 +1523,7 @@ class Downloads(GuiCase):
         self.assertTrue(wait(lambda: it.status == "cancelled", 15), it.status)
         kept = mod.partial_size(it.dests)
         self.assertGreater(kept, 0)
-        self.assertIn("kept", app.view.row_for(it).status.cget("text"))
+        self.assertIn("kept", card(it)["full"]["status"])
         app.retry_item(it)
         self.assertTrue(wait(lambda: it.status == "done", 40), it.status)
         self.assertTrue(it.resumed)
@@ -1280,7 +1545,7 @@ class Downloads(GuiCase):
         self.assertTrue(wait(lambda: it.status == "failed", 15), it.status)
         self.assertIn("Private video", mod.friendly_error(it.error))
         self.assertEqual(it.retries, 0)
-        self.assertIn("Private video", app.view.row_for(it).status.cget("text"))
+        self.assertIn("Private video", card(it)["full"]["status"])
         app.retry_item(it)
         self.assertTrue(wait(lambda: it.status == "failed", 15))
 
@@ -1292,6 +1557,7 @@ class Downloads(GuiCase):
             self.assertTrue(wait(lambda: len(app.items) == 3, 15), len(app.items))
         self.assertTrue(all(it.status == "queued" for it in app.items))
         self.assertTrue(app.items[0].title.startswith("Playlist video number 1"))
+        pump(50)
         self.assertIn("Playlist 'My Test Playlist': 3 videos added.", self.log_text())
 
 
@@ -1312,12 +1578,12 @@ class PauseResume(GuiCase):
         self.assertTrue(0 < kept < FULL_SIZE, kept)
         pump(500)
         self.assertEqual(mod.partial_size(it.dests), kept, "the download kept running after 'Pause'")
-        row = app.view.row_for(it)
-        self.assertRegex(row.status.cget("text"), r"^Paused at \d+%\s+·\s+.* kept$")
-        self.assertEqual(row.primary.cget("text"), "Resume")
-        self.assertEqual(row.strip.cget("background"), mod.COLORS["dark"]["warn"])
-        self.assertIn("1 paused", app.tabbar.summary.cget("text"))
-        self.assertEqual(app.start_btn.cget("text"), "Resume all (1)")
+        row = card(it)
+        self.assertRegex(row["full"]["status"], r"^Paused at \d+%\s+·\s+.* kept$")
+        self.assertEqual(row["primary_text"], "Resume")
+        self.assertEqual(colour_at(it, "strip"), theme.COLORS["dark"]["warn"])
+        self.assertIn("1 paused", app.summary.text())
+        self.assertEqual(app.start_btn.text(), "Resume all (1)")
         app.resume_item(it)
         self.assertTrue(wait(lambda: it.status == "done", 40), it.status)
         self.assertTrue(it.resumed, "yt-dlp did not report that it continued")
@@ -1326,8 +1592,8 @@ class PauseResume(GuiCase):
 
     def test_space_pauses_and_resumes_the_selection(self):
         it = self.start_slow("space")
-        app.row_click(it, Click())
-        self.assertEqual(app.toggle_pause(), "break")
+        app.row_click(it)
+        app.toggle_pause()
         self.assertTrue(wait(lambda: it.status == "paused", 15), it.status)
         app.toggle_pause()
         self.assertTrue(wait(lambda: it.status in ("downloading", "done"), 15), it.status)
@@ -1338,14 +1604,14 @@ class PauseResume(GuiCase):
         app.parallel_var.set("2")
         app.start_all()
         self.assertTrue(wait(lambda: sum(i.status == "downloading" and i.pct >= 10 for i in items) == 2, 20))
-        self.assertTrue(app.stop_btn.winfo_ismapped())
+        self.assertTrue(shown(app.stop_btn))
         app.pause_all()
         self.assertTrue(wait(lambda: sum(i.status == "paused" for i in items) == 2, 15), [i.status for i in items])
         pump(400)
         self.assertEqual([i.status for i in items].count("queued"), 1, "the waiting item must not start")
         self.assertFalse(app.running)
-        self.assertEqual(app.start_btn.cget("text"), "Resume all (3)")
-        self.assertFalse(app.stop_btn.winfo_ismapped())
+        self.assertEqual(app.start_btn.text(), "Resume all (3)")
+        self.assertFalse(shown(app.stop_btn))
         app.start_all()
         self.assertTrue(wait(lambda: all(i.status == "done" for i in items), 60), [i.status for i in items])
 
@@ -1358,7 +1624,7 @@ class PauseResume(GuiCase):
         self.assertEqual(it.status, "cancelled")
         self.assertEqual(mod.partial_size(it.dests), kept)
         app.start_over([it])
-        self.assertIn("Deleted", app.toast_lbl.cget("text"))
+        self.assertIn("Deleted", app.toast_lbl.text())
         self.assertTrue(wait(lambda: it.status == "done", 40), it.status)
         self.assertFalse(it.resumed, "starting over must not continue the old data")
         self.assertEqual(Path(it.path).stat().st_size, FULL_SIZE)
@@ -1393,8 +1659,8 @@ class Persistence(GuiCase):
         self.assertEqual(back[paused.url].dests, [str(self.out / "p.mp4")])
         self.assertEqual(back[waiting.url].overrides, {"mode": "mp3"})
         pump(50)
-        self.assertIn("paused when the app was closed", " ".join(
-            w.cget("text") for w in app.notice.winfo_children() if isinstance(w, mod.ttk.Label)))
+        self.assertIn("paused when the app was closed", app.notice_shown()["text"])
+        self.assertEqual(app.notice_shown()["actions"], ["Resume all"])
 
     def test_a_crash_during_a_download_is_repaired_before_resuming(self):
         it = add(U("slow_crash"))
@@ -1435,7 +1701,7 @@ class AutoRetry(GuiCase):
         app.start_item(it)
         seen = []
         self.assertTrue(wait(lambda: it.status == "done" or (
-            seen.append(app.view.row_for(it).status.cget("text")) or False), 40), it.status)
+            seen.append(card(it)["full"]["status"]) or False), 40), it.status)
         self.assertTrue(any(re.match(r"Connection problem - retrying in \d+ s \(\d/3\)", t) for t in seen), seen[-3:])
         self.assertEqual(self.log_text().count("Network problem - retrying in"), 2)
         self.assertTrue(it.resumed)
@@ -1480,10 +1746,19 @@ class Options(GuiCase):
         saved = app.collect_options()
         self.addCleanup(app.apply_options, saved)
 
+    def pick(self, dialog, *ids):
+        dialog.tree.clearSelection()
+        for i in range(dialog.tree.topLevelItemCount()):
+            row = dialog.tree.topLevelItem(i)
+            if row.text(0) in ids:
+                row.setSelected(True)
+        pump(20)
+
     def test_item_options_and_window_settings_reach_yt_dlp(self):
         it = add(U("opts"))
-        dialog = mod.ItemDialog(app, it)
-        self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+        dialog = dialogs.ItemDialog(app, it)
+        self.addCleanup(dialog.close)
+        dialog.show()
         dialog.mode_var.set(mod.mode_label("video720"))
         dialog.start_var.set("0:10")
         dialog.end_var.set("0:30")
@@ -1491,27 +1766,21 @@ class Options(GuiCase):
         dialog.split_var.set(True)
         dialog.extra_var.set("--restrict-filenames --foo 'a b'")
         dialog.load_formats()
-        self.assertTrue(wait(lambda: len(dialog.rows) == 3, 15), dialog.rows)
+        self.assertTrue(wait(lambda: len(getattr(dialog, "rows", [])) == 3, 15))
         self.assertEqual([r["id"] for r in dialog.rows], ["137", "18", "251"])      # storyboard skipped
-        dialog.tree.selection_set(("251", "137"))
-        dialog.tree.event_generate("<<TreeviewSelect>>")
-        dialog.update()
+        self.pick(dialog, "251", "137")
         self.assertEqual(dialog.picked_format, "137+251")
-        dialog.tree.selection_set(("137",))
-        dialog.tree.event_generate("<<TreeviewSelect>>")
-        dialog.update()
+        self.pick(dialog, "137")
         self.assertEqual(dialog.picked_format, "137+ba/137")
-        dialog.tree.selection_set(("251", "137"))
-        dialog.tree.event_generate("<<TreeviewSelect>>")
-        dialog.update()
+        self.pick(dialog, "251", "137")
         dialog.chap_var.set(True)
-        dialog.accept()
+        dialog.apply()
         ov = it.overrides
         self.assertEqual((ov.get("mode"), ov.get("format"), ov.get("section")),
                          ("video720", "137+251", "*0:00:10-0:00:30"))
         self.assertTrue(ov.get("exact") and ov.get("split") and ov.get("chapters") is True)
         app.view.touch(it)
-        self.assertIn("⚙", app.view.row_for(it).meta.cget("text"))
+        self.assertIn("⚙", card(it)["full"]["meta"])
 
         app.subs_var.set(True)
         app.sub_langs_var.set("en,fr")
@@ -1540,17 +1809,17 @@ class Options(GuiCase):
 
     def test_an_invalid_cut_time_is_rejected(self):
         it = add(U("badtime"))
-        dialog = mod.ItemDialog(app, it)
-        self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+        dialog = dialogs.ItemDialog(app, it)
+        self.addCleanup(dialog.close)
         dialog.start_var.set("abc")
-        with mock.patch.object(mod.messagebox, "showwarning") as warned:
-            dialog.accept()
+        with mock.patch.object(app, "warn") as warned:
+            dialog.apply()
         self.assertTrue(warned.called)
         self.assertEqual(it.overrides, {})
 
     def delete_test_profile(self):
         app.profile_var.set("Test1")
-        with mock.patch.object(mod.messagebox, "askyesno", return_value=True):
+        with mock.patch.object(app, "ask", return_value=True):
             app.delete_profile()
 
     def test_profiles_store_and_restore_the_settings(self):
@@ -1561,34 +1830,63 @@ class Options(GuiCase):
         self.addCleanup(self.delete_test_profile)
         app.name_var.set("other")
         app.kind_var.set("audio")
-        app._on_kind()
         app.profile_var.set("Test1")
         app.load_profile()
         self.assertEqual((app.name_var.get(), app.mode_key(), app.kind_var.get()), ("XYZ", "video1080", "video"))
         self.assertIn("Test1", mod.load_settings()["profiles"])
 
+    def test_video_and_audio_offer_their_own_qualities(self):
+        combo = app.quality_combo
+        video = [combo.itemText(i) for i in range(combo.count())]
+        self.assertIn("Up to 1080p", video)
+        app.kind_buttons["audio"].click()
+        audio = [combo.itemText(i) for i in range(combo.count())]
+        self.assertEqual((app.kind_var.get(), app.mode_key()), ("audio", "mp3"))
+        self.assertFalse(set(video) & set(audio))
+        self.assertFalse(app.also_combo.isEnabled(), "an audio download has no second audio file")
+        combo.setCurrentIndex(1)
+        self.assertEqual(app.mode_key(), [k for k in mod.MODES if mod.mode_kind(k) == "audio"][1])
+        app.kind_buttons["video"].click()
+        self.assertEqual(app.mode_key(), "video")
+        self.assertTrue(app.kind_buttons["video"].isChecked() and not app.kind_buttons["audio"].isChecked())
+        self.assertTrue(app.also_combo.isEnabled())
+
     def test_settings_window_is_a_single_instance_and_saves_on_close(self):
         app.open_settings()
+        first = app.settings_win
         app.open_settings()
-        root.update()
-        windows = [w for w in root.winfo_children() if isinstance(w, mod.SettingsDialog)]
-        self.assertEqual(len(windows), 1)
+        pump(30)
+        self.assertIs(app.settings_win, first)
+        self.assertEqual(sum(isinstance(w, dialogs.SettingsDialog) and w.isVisible() for w in qt.topLevelWidgets()), 1)
         self.assertIsNotNone(app.subs_check)
+        app.limit_var.set("3M")
         app.settings_win.close()
-        root.update()
+        pump(30)
         self.assertIsNone(app.subs_check)
-        self.assertFalse(app.settings_win.winfo_exists())
+        self.assertFalse(first.isVisible())
+        self.assertEqual(mod.load_settings()["limit"], "3M")
+        app.limit_var.set("")
+
+    def test_the_switches_in_the_settings_change_the_real_options(self):
+        dialog = dialogs.SettingsDialog(app)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        pump(30)
+        before = app.thumb_var.get()
+        switch = next(w for w in dialog.findChildren(theme.Switch) if w.accessibleName() == "Embed thumbnail")
+        self.assertEqual(switch.isChecked(), before)
+        switch.click()
+        self.assertEqual(app.thumb_var.get(), not before)
+        app.thumb_var.set(before)
+        self.assertEqual(switch.isChecked(), before, "the switch follows the option")
 
     def test_clipboard_watcher_adds_only_new_links(self):
-        root.clipboard_clear()
-        root.clipboard_append(U("from_clip_before"))
-        root.update()
+        set_clip(U("from_clip_before"))
         app.clip_watch_var.set(True)
         self.addCleanup(lambda: app.clip_watch_var.set(False))
         pump(1500)
         self.assertFalse(any("from_clip_before" in i.url for i in app.items), "existing clipboard text is not added")
-        root.clipboard_clear()
-        root.clipboard_append(U("from_clip_new"))
+        set_clip(U("from_clip_new"))
         self.assertTrue(wait(lambda: any("from_clip_new" in i.url for i in app.items), 6))
 
 
@@ -1596,24 +1894,41 @@ class Options(GuiCase):
 
 class AboutAndIcons(GuiCase):
     def test_about_shows_the_tool_versions_and_copies_them(self):
-        dialog = mod.AboutDialog(app)
-        self.addCleanup(dialog.destroy)
-        self.assertTrue(wait(lambda: "yt-dlp:" in dialog.info_var.get(), 10), dialog.info_var.get())
-        self.assertIn("Python", dialog.info_var.get())
+        dialog = dialogs.AboutDialog(app)
+        self.addCleanup(dialog.close)
+        self.assertTrue(wait(lambda: "yt-dlp:" in dialog.info_text(), 10), dialog.info_text())
+        self.assertIn("Python", dialog.info_text())
+        self.assertIn("Qt ", dialog.info_text())
         dialog.copy_info()
-        self.assertIn("yt-dlp:", root.clipboard_get())
+        self.assertIn("yt-dlp:", clip())
+
+    def test_the_window_and_the_tray_have_an_icon(self):
+        self.assertFalse(app.windowIcon().isNull())
+        self.assertIn(256, [s.width() for s in theme.app_icon().availableSizes()])
+        image = theme.icon_pixmap(64, dpr=1.0).toImage()
+        self.assertEqual((image.width(), image.height()), (64, 64))
+        self.assertEqual(image.pixelColor(0, 0).alpha(), 0, "rounded corners")
+        self.assertGreater(image.pixelColor(32, 8).alpha(), 250)
+        self.assertFalse(theme.tray_icon(True).isNull())
+        self.assertTrue(theme.tray_icon(True).isMask(), "a Mac menu-bar icon adapts to light and dark bars")
 
     def test_icons_for_the_release_build(self):
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is not installed (only the release build needs it)")
         names = mod.write_icons(str(self.out / "icons"))
         self.assertEqual(names, ["icon.png", "icon.ico", "icon.icns"])
         for name in names:
             self.assertGreater((self.out / "icons" / name).stat().st_size, 1000)
         with Image.open(self.out / "icons" / "icon.png") as icon:
             self.assertEqual(icon.size, (1024, 1024))
-        self.assertIsNotNone(getattr(app, "icon_photo", None), "the window icon was not set")
 
     def test_icon_command_line_flag(self):
+        try:
+            __import__("PIL")
+        except ImportError:
+            self.skipTest("Pillow is not installed (only the release build needs it)")
         import subprocess
         target = self.out / "flag"
         done = subprocess.run([sys.executable, str(gs.ROOT / "simple-ytdlp.py"), "--make-icons", str(target)],

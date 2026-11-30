@@ -2,9 +2,10 @@
 """Builds the pictures for the Chrome Web Store listing (extension/store/*.png).
 
 The real popup and settings page of the extension are photographed in Chromium (Playwright) while the real app
-window - filled with made-up downloads, like the README's pictures - runs on a virtual display:
+window - filled with made-up downloads, like the README's pictures - runs off screen. Chromium only loads
+extensions with a window, so it needs a display:
 
-    pip install playwright pillow sv-ttk && playwright install chromium
+    pip install playwright pillow PySide6-Essentials && playwright install chromium
     xvfb-run -a -s "-screen 0 1800x1100x24" python extension/store/make_assets.py
 
 Writes screenshot-1.png and screenshot-2.png (1280x800) and promo-small.png (440x280).
@@ -74,8 +75,8 @@ def headline(img, text, sub):
 class Driver:
     """The Chromium with the extension (tests/extension_driver.py), controlled while the window keeps running."""
 
-    def __init__(self, root, shots_dir):
-        self.root = root
+    def __init__(self, qt, shots_dir):
+        self.qt = qt
         self.answers = queue.Queue()
         self.proc = subprocess.Popen([sys.executable, str(ROOT / "tests" / "extension_driver.py"),
                                       str(ROOT / "extension"), str(shots_dir)],
@@ -100,7 +101,7 @@ class Driver:
                 pass
             return bool(got)
 
-        if not gs.wait_until(self.root, ready, timeout):
+        if not gs.wait_until(self.qt, ready, timeout):
             raise SystemExit("Chromium did not answer")
         if got[0].get("error"):
             raise SystemExit(got[0]["error"])
@@ -129,12 +130,12 @@ def main():
     for p in patches:
         p.start()
     work = Path(tempfile.mkdtemp(prefix="store-"))
-    mod.__version__ = "2.6"                                     # what "Connected to simple-ytdlp ..." shows
+    mod.__version__ = "3.0"                                     # what "Connected to simple-ytdlp ..." shows
     shots = ms.Shots("light")
     driver = None
     try:
         app = shots.app
-        driver = Driver(shots.root, work)
+        driver = Driver(shots.qt, work)
         app.trusted.add(driver.hello["base"])
         # the real popup talking to the real window; the list is staged afterwards with the README's made-up videos
         out = driver("popup_stub https://video.example/watch?v=alps")
@@ -158,13 +159,9 @@ def main():
 
         app.open_settings()
         win = app.settings_win
-        win.geometry("+60+20")
-        win.lift()
-        shots.pump(500)
-        dialog = shots.grab(win)
-        box = next(w for w in _walk(win) if w.winfo_class() == "TLabelframe" and _text(w) == "Login and network")
-        top = box.winfo_rooty() - win.winfo_rooty() - 14
-        section = dialog.crop((0, top, dialog.width, top + box.winfo_height() + 16))
+        win.nav.setCurrentRow(win.PAGES.index("Login and network"))
+        shots.pump(300)
+        section = ms.crop(shots.grab(win), (0, 0, win.width(), 280))      # without the empty rest of the page
         win.close()
 
         popup = Image.open(work / "popup-added.png")
@@ -205,19 +202,6 @@ def main():
         shots.close()
         for p in reversed(patches):
             p.stop()
-
-
-def _walk(widget):
-    for child in widget.winfo_children():
-        yield child
-        yield from _walk(child)
-
-
-def _text(widget):
-    try:
-        return widget.cget("text")
-    except Exception:
-        return ""
 
 
 if __name__ == "__main__":

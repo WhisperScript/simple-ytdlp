@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Regenerates the screenshots of the README (docs/img/*.png), in the dark and the light theme.
 
-The real window is filled with made-up downloads (no network and no yt-dlp needed), photographed from a
-virtual display and - for the "how it works" pictures - annotated with numbered call-outs.
+The real window is filled with made-up downloads (no network and no yt-dlp needed), rendered off screen at twice
+its size (sharp on high-density displays) and - for the "how it works" pictures - annotated with numbered
+call-outs.
 
-Run it on Linux with Tk, sv-ttk and Pillow installed:
+Run it with PySide6 and Pillow installed (no display needed):
 
-    xvfb-run -a -s "-screen 0 1800x1100x24" python docs/make_screenshots.py
+    python docs/make_screenshots.py            (or: ... make_screenshots.py dark)
 
-The pictures show the Linux fonts; on Windows and macOS the text looks a little different.
+The pictures show the fonts of the system they are made on; elsewhere the text looks a little different.
 """
+import io
 import os
 import sys
 import tempfile
@@ -19,9 +21,12 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "img"
+K = 2                                                     # pixels per unit of the window's own coordinates
+os.environ["QT_SCALE_FACTOR"] = str(K)
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(ROOT / "tests"))
 import gui_support as gs  # noqa: E402
-from PIL import Image, ImageDraw, ImageFont, ImageGrab  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 CALLOUT = (217, 72, 15)                                   # call-out colour: visible on light and dark
 PAGE = {"dark": (13, 17, 23), "light": (255, 255, 255)}   # GitHub's page background around the pictures
@@ -129,13 +134,15 @@ def font(size):
 
 
 class Notes:
-    """Numbered call-outs on a picture: a ring around a part of the window, a label, a line between them."""
+    """Numbered call-outs on a picture: a ring around a part of the window, a label, a line between them.
+    All positions are given in the window's coordinates (the picture is K times as large)."""
 
-    S = 3                                                 # drawn at 3x and scaled down: smooth edges
+    S = 4                                                 # drawn at 4x and scaled down: smooth edges
 
     def __init__(self, img):
         self.img = img.convert("RGBA")
-        self.layer = Image.new("RGBA", (img.width * self.S, img.height * self.S), (0, 0, 0, 0))
+        self.width, self.height = img.width // K, img.height // K
+        self.layer = Image.new("RGBA", (self.width * self.S, self.height * self.S), (0, 0, 0, 0))
         self.d = ImageDraw.Draw(self.layer)
         self.font = font(17 * self.S)
 
@@ -153,8 +160,8 @@ class Notes:
         tw = (box[2] - box[0]) / S
         badge = 26
         pw, ph = badge + 8 + tw + 14, 34
-        px = min(max(at[0], 6), self.img.width - pw - 6)
-        py = min(max(at[1], 6), self.img.height - ph - 6)
+        px = min(max(at[0], 6), self.width - pw - 6)
+        py = min(max(at[1], 6), self.height - ph - 6)
         # the line first, so the label covers its end
         cx, cy = x0 + (x1 - x0) / 2, y0 + (y1 - y0) / 2
         lx, ly = min(max(cx, px), px + pw), min(max(cy, py), py + ph)
@@ -176,16 +183,21 @@ class Notes:
 
 def canvas(img, theme, top=0, bottom=0, left=0, right=0):
     """The picture on a larger background of the page's colour (room for call-out labels); also its offset."""
-    out = Image.new("RGB", (img.width + left + right, img.height + top + bottom), PAGE[theme])
-    out.paste(img, (left, top))
+    out = Image.new("RGB", (img.width + (left + right) * K, img.height + (top + bottom) * K), PAGE[theme])
+    out.paste(img, (left * K, top * K))
     return out, (left, top)
 
 
 def framed(img, theme):
     """A window picture with a thin line around it."""
-    out = Image.new("RGB", (img.width + 2, img.height + 2), EDGE[theme])
-    out.paste(img, (1, 1))
+    out = Image.new("RGB", (img.width + 2 * K, img.height + 2 * K), EDGE[theme])
+    out.paste(img, (K, K))
     return out
+
+
+def crop(img, box):
+    """A part of a picture; the box is in the window's coordinates."""
+    return img.crop(tuple(v * K for v in box))
 
 
 def save(img, name, theme):
@@ -199,9 +211,12 @@ def save(img, name, theme):
 
 class Shots:
     def __init__(self, theme):
+        from PySide6.QtGui import QPixmap
         self.theme = theme
-        self.mod, self.root, self.app = gs.start_app({"theme": theme, "mode": "video", "parallel": 2, "autostart": True})
-        self.root.geometry(f"{WINDOW[0]}x{WINDOW[1]}+40+40")
+        self.mod, self.qt, self.app = gs.start_app({"theme": theme, "mode": "video", "parallel": 2, "autostart": True})
+        self.queue = sys.modules["simple_ytdlp.gui.queue"]
+        self.dialogs = sys.modules["simple_ytdlp.gui.dialogs"]
+        self.app.resize(*WINDOW)
         self.folder = Path.home() / "Downloads" / "yt-dlp"
         self.app.out_var.set(str(self.folder))
         self.app._update_folder_label()
@@ -209,7 +224,7 @@ class Shots:
         tmp = Path(tempfile.mkdtemp(prefix="thumbs-"))
         for key, (_title, _channel, _secs, scene) in CARDS.items():
             scene().save(tmp / f"{key}.jpg")
-            self.thumbs[key] = self.mod.fetch_thumbnail((tmp / f"{key}.jpg").as_uri())
+            self.thumbs[key] = QPixmap.fromImage(self.queue.fetch_thumb_image((tmp / f"{key}.jpg").as_uri()))
         self.part = tmp / "sourdough.mp4"
         Path(str(self.part) + ".part").write_bytes(b"")
         with open(str(self.part) + ".part", "r+b") as fh:          # a sparse 12.4 MiB "partial download"
@@ -240,32 +255,43 @@ class Shots:
         app.running = running
         app.batch_ids = {it.id for it in app.items}
         app._items_changed()
-        for it in app.items:
-            app.view.touch(it)
         app.update_state()
         app._ensure_retry_tick()
-        app.view.canvas.yview_moveto(0.0)
-        self.pump(400)
+        app.view.verticalScrollBar().setValue(0)
+        app._hide_toast()
+        self.pump(300)
 
     def pump(self, ms=300):
-        gs.pump(self.root, ms)
+        gs.pump(self.qt, ms)
 
     # -- pictures
 
     def grab(self, widget=None):
-        widget = widget or self.root
-        widget.update_idletasks()
-        widget.update()
-        x, y, w, h = widget.winfo_rootx(), widget.winfo_rooty(), widget.winfo_width(), widget.winfo_height()
-        return ImageGrab.grab(bbox=(x, y, x + w, y + h), xdisplay=os.environ.get("DISPLAY")).convert("RGB")
+        """A picture of the window (or a dialog), K times as large as its size on screen."""
+        from PySide6.QtCore import QBuffer
+        buffer = QBuffer()
+        buffer.open(QBuffer.ReadWrite)
+        (widget or self.app).grab().save(buffer, "PNG")
+        return Image.open(io.BytesIO(bytes(buffer.data()))).convert("RGB")
 
     def rect(self, widget, origin=None):
-        """A widget's box in the coordinates of the window picture."""
-        ox, oy = origin or (self.root.winfo_rootx(), self.root.winfo_rooty())
-        x, y = widget.winfo_rootx() - ox, widget.winfo_rooty() - oy
-        return x, y, x + widget.winfo_width(), y + widget.winfo_height()
+        """A widget's box in the coordinates of the window (or of the dialog given as origin)."""
+        from PySide6.QtCore import QPoint
+        at = widget.mapTo(origin or self.app, QPoint(0, 0))
+        return at.x(), at.y(), at.x() + widget.width(), at.y() + widget.height()
 
-    def queue(self):
+    def union(self, *widgets):
+        boxes = [self.rect(w) for w in widgets]
+        return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+    def part_rect(self, item, part):
+        """A part of an item's card (see card_layout) in the coordinates of the window."""
+        lay = self.app.view.card(item)
+        r = lay[part].translated(lay["at"].topLeft())
+        at = self.app.view.viewport().mapTo(self.app, r.topLeft())
+        return at.x(), at.y(), at.x() + r.width(), at.y() + r.height()
+
+    def queue_cards(self):
         """The mixed queue of the hero picture."""
         self.clear()
         self.card("yoga", "done", pct=100, size="210.4 MiB", path=str(self.folder / "yoga.mp4"))
@@ -285,21 +311,21 @@ class Shots:
     # -- the set
 
     def hero(self):
-        self.queue()
+        self.queue_cards()
         save(framed(self.grab(), self.theme), "hero", self.theme)
 
     def step_paste(self):
+        from PySide6.QtWidgets import QPushButton
         self.clear()
         self.show(running=False)
         out, (dx, dy) = canvas(framed(self.grab(), self.theme), self.theme, top=64)
         n = Notes(out)
 
-        def at(widget):
-            r = self.rect(widget)
+        def at(r):
             return r[0] + dx + 1, r[1] + dy + 1, r[2] + dx + 1, r[3] + dy + 1
-        n.callout(at(self.app.url_entry), "Paste the link here - or press Ctrl+V (Cmd+V on a Mac) anywhere", 1,
-                  (dx + 30, 12))
-        button = at(self.app.empty_actions.winfo_children()[0])
+        n.callout(at(self.rect(self.app.url_entry)), "Paste the link here - or press Ctrl+V (Cmd+V on a Mac) anywhere",
+                  1, (dx + 30, 12))
+        button = at(self.rect(self.app.empty_actions.findChildren(QPushButton)[0]))
         n.callout(button, "Or click this button", 2, (button[0], button[3] + 34))
         save(n.result(), "step1-paste", self.theme)
 
@@ -307,25 +333,22 @@ class Shots:
         app = self.app
         self.clear()
         self.show(running=False)
-        kinds = app.quality_combo.master.winfo_children()[0]             # the Video | Audio switch
-        also = app.also_lbl.master                                        # "Also save audio" + its menu
         top = self.rect(app.url_entry)[1] - 10
         bottom = self.rect(app.quality_combo)[3] + 12
         crops = {}
         for kind in ("video", "audio"):
             app.kind_var.set(kind)
-            app._on_kind()
-            self.pump(250)
+            self.pump(200)
             shot = self.grab()
-            crops[kind] = framed(shot.crop((0, top, shot.width, bottom)), self.theme)
-        boxes = {name: self.rect(w) for name, w in (("kinds", kinds), ("quality", app.quality_combo), ("also", also))}
+            crops[kind] = framed(crop(shot, (0, top, WINDOW[0], bottom)), self.theme)
+        boxes = {"kinds": self.union(*app.kind_buttons.values()), "quality": self.rect(app.quality_combo),
+                 "also": self.union(app.also_lbl, app.also_combo)}
         app.kind_var.set("video")
-        app._on_kind()
         gap, margin = 70, 64
-        h = crops["video"].height
-        out = Image.new("RGB", (crops["video"].width, h * 2 + gap + margin), PAGE[self.theme])
+        w, h = crops["video"].width // K, crops["video"].height // K
+        out = Image.new("RGB", (w * K, (h * 2 + gap + margin) * K), PAGE[self.theme])
         out.paste(crops["video"], (0, 0))
-        out.paste(crops["audio"], (0, h + gap))
+        out.paste(crops["audio"], (0, (h + gap) * K))
         n = Notes(out)
 
         def at(name, row):
@@ -345,21 +368,19 @@ class Shots:
         self.card("yoga", "done", pct=100, size="210.4 MiB", path=str(self.folder / "yoga.mp4"))
         self.card("alps", "downloading", pct=64, size="812.40MiB", speed="11.20MiB/s", eta="00:22")
         self.card("piano", "queued")
-        self.root.geometry(f"{WINDOW[0]}x560+40+40")
+        app.resize(WINDOW[0], 560)
         self.show()
         out, (dx, dy) = canvas(framed(self.grab(), self.theme), self.theme, bottom=70)
 
-        def at(widget):
-            r = self.rect(widget)
+        def at(r):
             return r[0] + dx + 1, r[1] + dy + 1, r[2] + dx + 1, r[3] + dy + 1
         n = Notes(out)
-        row = app.view.row_for(app.items[0])
-        status = at(row.status)
-        n.callout(at(row.primary), "Opens the folder", 1, (status[0] + 250, status[1] - 6))
-        chip = at(app.folder_btn)
+        status = at(self.part_rect(app.items[0], "status"))
+        n.callout(at(self.part_rect(app.items[0], "primary")), "Opens the folder", 1, (status[0] + 250, status[1] - 6))
+        chip = at(self.rect(app.folder_btn))
         n.callout(chip, "Your files are saved here - click to pick another folder", 2, (chip[0] + 10, chip[3] + 30))
         save(n.result(), "step3-files", self.theme)
-        self.root.geometry(f"{WINDOW[0]}x{WINDOW[1]}+40+40")
+        app.resize(*WINDOW)
         self.pump(200)
 
     def pause_resume(self):
@@ -367,22 +388,20 @@ class Shots:
         self.pause_states()
         shot = self.grab()
         top = self.rect(app.tabbar)[1] - 2
-        rows = [app.view.row_for(it) for it in app.items]
-        bottom = self.rect(rows[-1].outer)[3] + 8
-        out, (dx, dy) = canvas(framed(shot.crop((0, top, shot.width, bottom)), self.theme), self.theme,
+        bottom = self.part_rect(app.items[-1], "card")[3] + 8
+        out, (dx, dy) = canvas(framed(crop(shot, (0, top, WINDOW[0], bottom)), self.theme), self.theme,
                                right=330, bottom=64)
 
-        def at(widget):
-            r = self.rect(widget)
+        def at(r):
             return r[0] + dx + 1, r[1] - top + dy + 1, r[2] + dx + 1, r[3] - top + dy + 1
         n = Notes(out)
-        pause, resume = at(rows[0].primary), at(rows[1].primary)
+        pause, resume = (at(self.part_rect(it, "primary")) for it in app.items[:2])
         n.callout(pause, "Pause any time", 1, (pause[2] + 70, pause[1] - 46))
         n.callout(resume, "Continue where it stopped", 2, (resume[2] + 40, resume[3] + 12))
-        status = at(rows[2].status)
-        text = rows[2].status.cget("text")
-        n.callout((status[0], status[1], status[0] + app.font_status.measure(text) + 8, status[3]),
-                  "Internet dropped? It retries by itself", 3, (status[0], out.height - 50), pad=2)
+        status = at(self.part_rect(app.items[2], "status"))
+        text = app.view.card(app.items[2])["text"]["status"]
+        n.callout((status[0], status[1], status[0] + app.view.fonts.fm["status"].horizontalAdvance(text) + 8, status[3]),
+                  "Internet dropped? It retries by itself", 3, (status[0], out.height // K - 50), pad=2)
         save(n.result(), "pause-resume", self.theme)
 
     def playlist(self):
@@ -391,42 +410,32 @@ class Shots:
                                                ("Packing list and gear", 602), ("Day 3 - Storm warning", 1187),
                                                ("Day 4 - The summit", 2033), ("Bloopers and outtakes", 244),
                                                ("Day 5 - Down to the valley", 1466), ("Thank you for 100k", 97)])]
-        d = self.mod.PlaylistDialog(self.root, "Five days in the Alps - the whole trip", entries,
-                                    self.mod.COLORS[self.theme])
-        d.geometry("+60+60")
+        d = self.dialogs.PlaylistDialog(self.app, "Five days in the Alps - the whole trip", entries)
         for i in (2, 5, 7):
-            d.checked[i] = False
-            d._render(i)
-        d._update_count()
-        d.lift()
-        self.pump(400)
-        shot = self.grab(d)
-        out, (dx, dy) = canvas(framed(shot, self.theme), self.theme, right=330)
+            d.set_checked(i, False)
+        d.show()
+        self.pump(300)
+        out, (dx, dy) = canvas(framed(self.grab(d), self.theme), self.theme, right=330)
 
         def at(r):
             return r[0] + dx + 1, r[1] + dy + 1, r[2] + dx + 1, r[3] + dy + 1
         n = Notes(out)
-        ox, oy = d.winfo_rootx(), d.winfo_rooty()
-        tree = at(self.rect(d.tree, (ox, oy)))
-        n.callout(tree, "Click a video to tick or untick it", 1, (tree[2] + 30, tree[1] + 150))
-        add = at(self.rect(d.add_btn, (ox, oy)))
+        rows = at(self.rect(d.list, d))
+        n.callout(rows, "Click a video to tick or untick it", 1, (rows[2] + 30, rows[1] + 150))
+        add = at(self.rect(d.add_btn, d))
         n.callout(add, "Add the ticked videos", 2, (add[2] + 30, add[1] - 70))
         save(n.result(), "playlist", self.theme)
-        d.destroy()
+        d.close()
 
     def settings(self):
         self.app.open_settings()
         win = self.app.settings_win
-        win.geometry("+60+40")
-        win.lift()
-        self.pump(500)
-        shot = self.grab(win)
-        shot = shot.crop((0, 0, shot.width, min(shot.height, 560)))
-        save(framed(shot, self.theme), "settings", self.theme)
+        self.pump(300)
+        save(framed(self.grab(win), self.theme), "settings", self.theme)
         win.close()
 
     def close(self):
-        gs.close_app(self.root)
+        gs.close_app(self.app)
 
 
 def main():
@@ -437,6 +446,7 @@ def main():
         mock.patch.object(mod, "ensure_tools", lambda log=print: True),
         mock.patch.object(mod, "find_js_runtime", lambda: []),
         mock.patch.object(mod, "find_ffmpeg", lambda: ("ffmpeg", "system")),
+        mock.patch.object(mod, "check_app_update", lambda: None),
     ]
     for p in patches:
         p.start()
@@ -444,13 +454,9 @@ def main():
         for theme in themes:
             shots = Shots(theme)
             try:
-                shots.hero()
-                shots.step_paste()
-                shots.step_choose()
-                shots.step_files()
-                shots.pause_resume()
-                shots.playlist()
-                shots.settings()
+                for picture in (shots.hero, shots.step_paste, shots.step_choose, shots.step_files,
+                                shots.pause_resume, shots.playlist, shots.settings):
+                    picture()
             finally:
                 shots.close()
     finally:

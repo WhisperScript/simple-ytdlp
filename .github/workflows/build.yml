@@ -64,38 +64,51 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          sed -i.bak "s/^__version__ = .*/__version__ = \"${TAG#v}\"/" simple-ytdlp.py
-          grep '^__version__' simple-ytdlp.py
+          sed -i.bak "s/^__version__ = .*/__version__ = \"${TAG#v}\"/" simple_ytdlp/core.py
+          rm simple_ytdlp/core.py.bak
+          grep '^__version__' simple_ytdlp/core.py
 
-      - name: Tk on Linux
+      - name: Libraries Qt needs on Linux (they are packed into the program)
         if: matrix.name == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y python3-tk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0
 
+      # Pillow only draws the icon files here; the program itself does not contain it.
       - name: Dependencies
-        run: python -m pip install pyinstaller imageio-ffmpeg certifi sv-ttk darkdetect pillow tkinterdnd2
-
-      - name: Tray icon (Windows, Linux - the Mac keeps the program in the Dock)
-        if: matrix.name == 'windows' || matrix.name == 'linux'
-        run: python -m pip install pystray
-
-      - name: Tray icon on desktops without GTK (Linux)
-        if: matrix.name == 'linux'
-        run: python -m pip install python-xlib
+        run: python -m pip install pyinstaller PySide6-Essentials imageio-ffmpeg certifi pillow
 
       - name: App icon (png, ico, icns)
         run: python simple-ytdlp.py --make-icons build-assets
 
       - name: Build (Windows - single file)
         if: matrix.name == 'windows'
-        run: pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --collect-all sv_ttk --collect-all tkinterdnd2 --collect-submodules pystray simple-ytdlp.py
+        run: pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
 
       - name: Build (Linux - single file)
         if: matrix.name == 'linux'
-        run: pyinstaller --onefile --windowed --name simple-ytdlp --collect-all imageio_ffmpeg --collect-all sv_ttk --collect-all tkinterdnd2 --collect-submodules pystray --collect-submodules Xlib simple-ytdlp.py
+        run: pyinstaller --onefile --windowed --name simple-ytdlp --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
 
       - name: Build (macOS - .app bundle)
         if: startsWith(matrix.name, 'macos')
-        run: pyinstaller --windowed --name simple-ytdlp --icon build-assets/icon.icns --collect-all imageio_ffmpeg --collect-all sv_ttk --collect-all tkinterdnd2 simple-ytdlp.py
+        run: pyinstaller --windowed --name simple-ytdlp --icon build-assets/icon.icns --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+
+      # The packaged program opens its window off screen and paints it once - a build that cannot start fails here.
+      - name: The packaged program starts (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist/simple-ytdlp.exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
+
+      - name: The packaged program starts (Linux)
+        if: matrix.name == 'linux'
+        run: dist/simple-ytdlp --self-test
+
+      - name: The packaged program starts (macOS)
+        if: startsWith(matrix.name, 'macos')
+        run: dist/simple-ytdlp.app/Contents/MacOS/simple-ytdlp --self-test
 
       - name: Package (Windows)
         if: matrix.name == 'windows'

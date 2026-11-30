@@ -1,0 +1,437 @@
+"""The download queue as a list of cards. Qt only creates what is in view, so a playlist with thousands of videos
+costs the same as one with ten. The cards are painted (not built from widgets): crisp on every screen scale."""
+from __future__ import annotations
+
+import urllib.request
+
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QAbstractItemView, QListView, QStyledItemDelegate, QToolTip
+
+from .. import core
+from .theme import COLORS, STATUS_COLOR, current_theme
+
+THUMB_W, THUMB_H = 128, 72
+CARD_H, CARD_GAP = 92, 8
+BTN_W, MORE_W, BTN_H = 110, 40, 30
+TEXT_X = 166                                    # where the text starts (after strip and thumbnail)
+
+
+def fetch_thumb_image(url: str) -> QImage | None:
+    """Download a thumbnail and crop it to the cards' 16:9 (at twice the size, for sharp high-density screens).
+    Runs in a worker thread: QImage may be used there, QPixmap may not."""
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": core.APP_NAME})
+        with urllib.request.urlopen(req, timeout=15, context=core._ssl_context()) as r:
+            img = QImage.fromData(r.read(4_000_000))
+        if img.isNull():
+            return None
+        w, h = THUMB_W * 2, THUMB_H * 2
+        img = img.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        return img.copy((img.width() - w) // 2, (img.height() - h) // 2, w, h)
+    except Exception:
+        return None
+
+
+class Fonts:
+    """The fonts of a card, derived from the application's font (the system's, on every platform)."""
+
+    def __init__(self, base: QFont):
+        size = base.pointSizeF() if base.pointSizeF() > 0 else 10.0
+
+        def make(delta: float, bold: bool = False) -> QFont:
+            f = QFont(base)
+            f.setPointSizeF(size + delta)
+            f.setBold(bold)
+            return f
+
+        self.title, self.status, self.small, self.badge = make(1, True), make(0), make(-1), make(-2, True)
+        self.fm = {k: QFontMetrics(getattr(self, k)) for k in ("title", "status", "small", "badge")}
+
+
+def card_layout(item: core.Item, width: int, fonts: Fonts) -> dict:
+    """Where everything of a card goes (rectangles relative to the card's top-left corner) and the texts as they
+    are shown (cut with an ellipsis where they do not fit)."""
+    fm = fonts.fm
+    th, mh, sh = fm["title"].height(), fm["small"].height(), fm["status"].height()
+    has_bar = item.status in ("fetching", "downloading", "paused")
+    more = QRect(width - 12 - MORE_W, (CARD_H - BTN_H) // 2, MORE_W, BTN_H)
+    primary = QRect(more.left() - 6 - BTN_W, more.top(), BTN_W, BTN_H)
+    tw = max(primary.left() - 14 - TEXT_X, 40)
+    block = th + mh + sh + (10 if has_bar else 0)
+    top = 10 + (THUMB_H - block) // 2
+    texts = {"title": item.title, "meta": core.card_meta(item), "status": core.status_text(item)}
+    shown = {"title": fm["title"].elidedText(texts["title"], Qt.ElideRight, tw),
+             "meta": fm["small"].elidedText(texts["meta"], Qt.ElideRight, tw),
+             "status": fm["status"].elidedText(texts["status"], Qt.ElideRight, tw)}
+    thumb = QRect(26, 10, THUMB_W, THUMB_H)
+    out = {"card": QRect(0, 0, width, CARD_H), "strip": QRect(12, 13, 4, 66), "thumb": thumb,
+           "title": QRect(TEXT_X, top, tw, th), "meta": QRect(TEXT_X, top + th, tw, mh),
+           "status": QRect(TEXT_X, top + th + mh, tw, sh), "primary": primary, "more": more,
+           "bar": QRect(TEXT_X, top + th + mh + sh + 5, tw, 3) if has_bar else None,
+           "text": shown, "full": texts, "primary_text": core.PRIMARY_ACTION[item.status], "badge": None,
+           "badge_text": ""}
+    if item.duration or item.live:
+        text = "LIVE" if item.live else core.fmt_duration(item.duration)
+        bw, bh = fm["badge"].horizontalAdvance(text) + 10, fm["badge"].height() + 2
+        out["badge"] = QRect(thumb.right() - 4 - bw, thumb.bottom() - 4 - bh, bw, bh)
+        out["badge_text"] = text
+    return out
+
+
+class QueueModel(QAbstractListModel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.app.items)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or index.row() >= len(self.app.items):
+            return None
+        item = self.app.items[index.row()]
+        if role == Qt.UserRole:
+            return item
+        if role in (Qt.DisplayRole, Qt.AccessibleTextRole):        # what a screen reader says
+            return f"{item.title}, {core.status_text(item)}"
+        return None
+
+
+class CardDelegate(QStyledItemDelegate):
+    def __init__(self, view: "QueueView"):
+        super().__init__(view)
+        self.view = view
+
+    def sizeHint(self, _option, _index) -> QSize:
+        return QSize(200, CARD_H + CARD_GAP)
+
+    def paint(self, p: QPainter, option, index) -> None:
+        item = index.data(Qt.UserRole)
+        if item is None:
+            return
+        view, app = self.view, self.view.app
+        c = COLORS[current_theme()]
+        fonts = view.fonts
+        r = option.rect
+        lay = card_layout(item, r.width(), fonts)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.translate(r.topLeft())
+        color = QColor(c[STATUS_COLOR[item.status]])
+        selected = item.id in app.selected
+        # the card
+        box = QRectF(lay["card"]).adjusted(1, 1, -1, -1)
+        p.setBrush(QColor(c["surface"]))
+        p.setPen(QPen(QColor(c["accent"]), 2) if selected else QPen(QColor(c["border"]), 1))
+        p.drawRoundedRect(box, 8, 8)
+        if view.hasFocus() and app.cursor == item.id and not selected:
+            p.setPen(QPen(QColor(c["accent"]), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(box, 8, 8)
+        # status strip
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(QRectF(lay["strip"]), 2, 2)
+        # thumbnail
+        self._thumb(p, item, lay, c)
+        # texts
+        for kind, font, fg in (("title", fonts.title, c["text"]), ("meta", fonts.small, c["muted"]),
+                               ("status", fonts.status, color)):
+            p.setFont(font)
+            p.setPen(QColor(fg))
+            p.drawText(lay[kind], Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, lay["text"][kind])
+        # progress
+        if lay["bar"] is not None:
+            bar = QRectF(lay["bar"])
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(c["track"]))
+            p.drawRoundedRect(bar, 1.5, 1.5)
+            p.setBrush(QColor(c["accent"] if item.status != "paused" else c["warn"]))
+            if item.status == "fetching":
+                span = bar.width() + 90
+                phase = (view.phase + item.id * 37) % span
+                x0 = bar.left() + min(max(phase - 60, 0), bar.width())
+                x1 = bar.left() + min(max(phase, 0), bar.width())
+                p.drawRoundedRect(QRectF(x0, bar.top(), max(x1 - x0, 0), bar.height()), 1.5, 1.5)
+            else:
+                p.drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * max(min(item.pct, 100), 0) / 100,
+                                         bar.height()), 1.5, 1.5)
+        # buttons
+        p.setFont(fonts.status)
+        for name, text in (("primary", lay["primary_text"]), ("more", "⋯")):
+            state = view.button_state(item, name)
+            p.setPen(QPen(QColor(c["accent"] if state == "focus" else c["border"]), 1))
+            p.setBrush(QColor(c["down"] if state == "down" else c["hover"] if state == "hover" else c["surface"]))
+            p.drawRoundedRect(QRectF(lay[name]).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+            p.setPen(QColor(c["text"]))
+            p.drawText(lay[name], Qt.AlignCenter, text)
+        p.restore()
+        app.request_thumb(item)
+
+    def _thumb(self, p: QPainter, item, lay: dict, c: dict) -> None:
+        rect = QRectF(lay["thumb"])
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 6, 6)
+        p.save()
+        p.setClipPath(clip)
+        if isinstance(item.thumb, QPixmap) and not item.thumb.isNull():
+            p.drawPixmap(rect, item.thumb, QRectF(item.thumb.rect()))
+        else:
+            p.fillRect(rect, QColor(c["thumb"]))
+            cx, cy = rect.center().x(), rect.center().y()
+            tri = QPainterPath()
+            tri.moveTo(cx - 8, cy - 11)
+            tri.lineTo(cx - 8, cy + 11)
+            tri.lineTo(cx + 12, cy)
+            tri.closeSubpath()
+            p.fillPath(tri, QColor(c["muted"]))
+        p.restore()
+        if lay["badge"] is not None:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#c62828") if item.live else QColor(0, 0, 0, 200))
+            p.drawRoundedRect(QRectF(lay["badge"]), 3, 3)
+            p.setFont(self.view.fonts.badge)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(lay["badge"], Qt.AlignCenter, lay["badge_text"])
+
+
+class QueueView(QListView):
+    """The list. Selection, keys and the buttons on the cards are handled here and passed on to the window."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.setObjectName("queue")
+        self.fonts = Fonts(self.font())
+        self.model_ = QueueModel(app)
+        self.setModel(self.model_)
+        self.setItemDelegate(CardDelegate(self))
+        self.setUniformItemSizes(True)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(24)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setFrameShape(QListView.NoFrame)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Download queue")
+        self.hover: tuple | None = None        # (item id, "primary" | "more") under the pointer
+        self.down: tuple | None = None         # ... being pressed
+        self.phase = 0
+        self._busy = QTimer(self)
+        self._busy.setInterval(40)
+        self._busy.timeout.connect(self._busy_tick)
+
+    # -- what the window calls
+
+    def layout(self) -> None:                  # noqa: A003 - the name the window uses for "the list changed"
+        """The list of items changed: show it (keeping the scroll position)."""
+        bar = self.verticalScrollBar()
+        pos = bar.value()
+        self.model_.beginResetModel()
+        self.model_.endResetModel()
+        bar.setValue(min(pos, bar.maximum()))
+        self._animate()
+
+    schedule = layout
+
+    def touch(self, item) -> None:
+        """One item changed: repaint its card."""
+        try:
+            row = self.app.items.index(item)
+        except ValueError:
+            return
+        self.viewport().update(self.visualRect(self.model_.index(row)))
+        self._animate()
+
+    def refresh_rows(self) -> None:
+        self.viewport().update()
+        self._animate()
+
+    def scroll_to(self, item) -> None:
+        if item in self.app.items:
+            self.scrollTo(self.model_.index(self.app.items.index(item)), QAbstractItemView.EnsureVisible)
+
+    def card(self, item) -> dict:
+        """The card's layout as it is painted (texts, rectangles in viewport coordinates under 'at')."""
+        rect = self.item_rect(item)
+        lay = card_layout(item, rect.width(), self.fonts)
+        lay["at"] = rect
+        return lay
+
+    def item_rect(self, item) -> QRect:
+        return self.visualRect(self.model_.index(self.app.items.index(item)))
+
+    def visible_items(self) -> list:
+        area = self.viewport().rect()
+        first, last = self.indexAt(area.topLeft() + QPoint(4, 1)), self.indexAt(area.bottomLeft() + QPoint(4, -1))
+        if not first.isValid():
+            return []
+        end = last.row() if last.isValid() else len(self.app.items) - 1
+        return self.app.items[first.row():end + 1]
+
+    def set_base_font(self, font: QFont) -> None:
+        self.fonts = Fonts(font)
+        self.viewport().update()
+
+    # -- the moving bar of cards that are still loading their info
+
+    def _animate(self) -> None:
+        busy = any(it.status == "fetching" for it in self.visible_items())
+        if busy and not self._busy.isActive():
+            self._busy.start()
+        elif not busy and self._busy.isActive():
+            self._busy.stop()
+
+    def _busy_tick(self) -> None:
+        self.phase += 6
+        for it in self.visible_items():
+            if it.status == "fetching":
+                self.viewport().update(self.item_rect(it))
+        self._animate()
+
+    # -- pointer
+
+    def target(self, pos: QPoint) -> tuple:
+        """(item, part) at a viewport position; part is 'primary', 'more', 'title', 'status' or ''."""
+        index = self.indexAt(pos)
+        if not index.isValid():
+            return None, ""
+        item = index.data(Qt.UserRole)
+        rect = self.visualRect(index)
+        if pos.y() > rect.top() + CARD_H:      # the gap below the card
+            return None, ""
+        lay = card_layout(item, rect.width(), self.fonts)
+        local = pos - rect.topLeft()
+        for part in ("primary", "more", "title", "status"):
+            if lay[part].contains(local):
+                return item, part
+        return item, ""
+
+    def button_state(self, item, name: str) -> str:
+        key = (item.id, name)
+        if self.down == key and self.hover == key:
+            return "down"
+        return "hover" if self.hover == key else ""
+
+    def _set_hover(self, key) -> None:
+        if key != self.hover:
+            self.hover = key
+            self.viewport().setCursor(Qt.PointingHandCursor if key else Qt.ArrowCursor)
+            self.viewport().update()
+
+    def mouseMoveEvent(self, event) -> None:
+        item, part = self.target(event.position().toPoint())
+        self._set_hover((item.id, part) if item is not None and part in ("primary", "more") else None)
+
+    def leaveEvent(self, event) -> None:
+        self._set_hover(None)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        self.setFocus(Qt.MouseFocusReason)
+        item, part = self.target(event.position().toPoint())
+        if event.button() != Qt.LeftButton:
+            return
+        if item is None:
+            self.app.clear_selection()
+        elif part in ("primary", "more"):
+            self.down = self.hover = (item.id, part)
+            self.viewport().update()
+        else:
+            mods = event.modifiers()
+            self.app.row_click(item, shift=bool(mods & Qt.ShiftModifier), toggle=bool(mods & Qt.ControlModifier))
+
+    def mouseReleaseEvent(self, event) -> None:
+        down, self.down = self.down, None
+        self.viewport().update()
+        if down is None or event.button() != Qt.LeftButton:
+            return
+        item, part = self.target(event.position().toPoint())
+        if item is not None and (item.id, part) == down:
+            if part == "primary":
+                self.app.card_primary(item)
+            else:
+                rect = self.card(item)
+                at = rect["at"].topLeft() + rect["more"].bottomLeft()
+                self.app.card_menu(item, self.viewport().mapToGlobal(at))
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        item, part = self.target(event.position().toPoint())
+        if event.button() == Qt.LeftButton and item is not None and part not in ("primary", "more"):
+            self.app.card_activate(item)
+
+    def contextMenuEvent(self, event) -> None:
+        item, _part = self.target(event.pos())
+        if item is not None:
+            self.app.card_menu(item, event.globalPos())
+        elif event.reason() == event.Reason.Keyboard and self.app.selected_items():
+            cur = self.app.selected_items()[0]
+            self.app.card_menu(cur, self.viewport().mapToGlobal(self.item_rect(cur).center()))
+
+    def viewportEvent(self, event) -> bool:
+        if event.type() == QEvent.ToolTip:
+            item, part = self.target(event.pos())
+            text = ""
+            if item is not None:
+                if part == "more":
+                    text = "More actions (or right-click the card)"
+                elif part == "status" and item.status == "failed":
+                    text = item.error
+                elif part == "title":
+                    text = core.card_tooltip(item)
+            if text:
+                QToolTip.showText(event.globalPos(), text, self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().viewportEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        if self.app.cursor is None and self.app.items and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+            self.app.key_move(0)               # arriving with Tab: the first card is the current one
+        self.viewport().update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.viewport().update()
+
+    # -- keys
+
+    def keyPressEvent(self, event) -> None:
+        app, key, mods = self.app, event.key(), event.modifiers()
+        shift, alt = bool(mods & Qt.ShiftModifier), bool(mods & Qt.AltModifier)
+        if event.matches(QKeySequence.SelectAll):
+            app.select_all()
+        elif key in (Qt.Key_Up, Qt.Key_Down):
+            delta = -1 if key == Qt.Key_Up else 1
+            if alt:
+                app.move_selected(delta)
+            else:
+                app.key_move(delta, extend=shift)
+        elif key == Qt.Key_Home:
+            app.key_move(-2)
+        elif key == Qt.Key_End:
+            app.key_move(2)
+        elif key in (Qt.Key_PageUp, Qt.Key_PageDown):
+            step = max(self.viewport().height() // (CARD_H + CARD_GAP) - 1, 1)
+            for _ in range(step):
+                app.key_move(-1 if key == Qt.Key_PageUp else 1, extend=shift)
+        elif key in (Qt.Key_Return, Qt.Key_Enter):
+            app.key_activate()
+        elif key in (Qt.Key_Delete, Qt.Key_Backspace):
+            app.key_remove()
+        elif key == Qt.Key_Escape:
+            app.clear_selection()
+        elif key == Qt.Key_Space:
+            app.toggle_pause()
+        elif key == Qt.Key_Menu:
+            super().keyPressEvent(event)
+        else:
+            event.ignore()                     # e.g. Tab moves on, shortcuts of the window still work
