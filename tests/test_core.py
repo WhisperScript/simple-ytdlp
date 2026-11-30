@@ -683,7 +683,8 @@ class Autostart(unittest.TestCase):
             self.assertEqual(app.launch_command(frozen=True, platform="darwin"),
                              ["/usr/bin/open", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
         with mock.patch.object(app.sys, "executable", "/opt/simple-ytdlp/simple-ytdlp"):
-            self.assertEqual(app.launch_command(frozen=True, platform="linux"), ["/opt/simple-ytdlp/simple-ytdlp"])
+            self.assertEqual(app.launch_command(frozen=True, platform="linux"),
+                             [str(Path("/opt/simple-ytdlp/simple-ytdlp"))])
         cmd = app.launch_command(frozen=False, platform="linux")
         self.assertEqual(cmd[0], app.sys.executable)
         self.assertTrue(cmd[1].endswith("simple-ytdlp.py"))
