@@ -11,7 +11,7 @@ permissions:
 jobs:
   # The core without the window: these also run on the oldest Python the command line supports.
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04                    # newer runner images no longer offer Python 3.9
     strategy:
       fail-fast: false
       matrix:
