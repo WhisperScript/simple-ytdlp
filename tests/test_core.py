@@ -1,21 +1,21 @@
 """Tests for the non-GUI core of simple-ytdlp (run: python -m unittest discover -s tests)."""
 import http.client
-import importlib.util
 import json
 import plistlib
 import shutil
 import socket
-import threading
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("simple_ytdlp", ROOT / "simple-ytdlp.py")
-app = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(app)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gui_support as gs  # noqa: E402
+
+app, _ = gs.load_app()                         # the core module, with its data folder in a temp dir
 
 
 class Progress(unittest.TestCase):
@@ -125,7 +125,7 @@ class BuildArgs(unittest.TestCase):
     def test_name_template(self):
         self.assertTrue(self.value(self.args(), "-o").endswith("%(title)s.%(ext)s"))
         self.assertTrue(self.value(self.args(name_template="a - %(title)s"), "-o").endswith("a - %(title)s.%(ext)s"))
-        self.assertIn("%(uploader)s/", self.value(self.args(sort_by_uploader=True), "-o"))
+        self.assertIn("%(uploader)s/", self.value(self.args(sort_by_uploader=True), "-o").replace("\\", "/"))
         self.assertTrue(self.value(self.args(name_template="x.%(ext)s"), "-o").endswith("x.%(ext)s"))
 
     def test_cut_chapters_and_extras(self):
@@ -375,16 +375,16 @@ class ReleaseNotes(unittest.TestCase):
 
 class DropsAndLive(unittest.TestCase):
     def test_links_in_dropped_text(self):
-        self.assertEqual(app.links_from_drop("look https://a.b/c and\nhttps://d.e/f", str.split), ["https://a.b/c", "https://d.e/f"])
+        self.assertEqual(app.links_from_drop("look https://a.b/c and\nhttps://d.e/f"), ["https://a.b/c", "https://d.e/f"])
 
     def test_links_in_dropped_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             lst, shortcut = Path(tmp) / "list.txt", Path(tmp) / "x.url"
             lst.write_text("# videos\nhttps://a.b/1\nhttps://a.b/2\n")
             shortcut.write_text("[InternetShortcut]\nURL=https://c.d/3\n")
-            self.assertEqual(app.links_from_drop(f"{lst} {shortcut}", str.split),
+            self.assertEqual(app.links_from_drop("", [str(lst), str(shortcut)]),
                              ["https://a.b/1", "https://a.b/2", "https://c.d/3"])
-            self.assertEqual(app.links_from_drop(str(Path(tmp) / "missing.txt"), str.split), [])
+            self.assertEqual(app.links_from_drop("", [str(Path(tmp) / "missing.txt")]), [])
 
     def test_live_streams_are_recognised(self):
         self.assertTrue(app.parse_info({"title": "t", "is_live": True})["live"])
@@ -666,8 +666,8 @@ class BridgeEndpoint(unittest.TestCase):
         self.assertEqual(self.bridge.start(), self.port)        # the freed port is taken again
 
 
-class AutostartAndTray(unittest.TestCase):
-    """'Start with the computer' on the three systems, the single-instance lock and the tray wrapper."""
+class Autostart(unittest.TestCase):
+    """'Start with the computer' on the three systems and the single-instance lock."""
 
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
@@ -681,12 +681,14 @@ class AutostartAndTray(unittest.TestCase):
             self.assertEqual(app.launch_command(frozen=True, platform="win32"), [r"C:\Apps\simple-ytdlp.exe"])
         with mock.patch.object(app.sys, "executable", "/Applications/simple-ytdlp.app/Contents/MacOS/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="darwin"),
-                             ["/usr/bin/open", "-a", "/Applications/simple-ytdlp.app", "--args"])
+                             ["/usr/bin/open", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
         with mock.patch.object(app.sys, "executable", "/opt/simple-ytdlp/simple-ytdlp"):
-            self.assertEqual(app.launch_command(frozen=True, platform="linux"), ["/opt/simple-ytdlp/simple-ytdlp"])
+            self.assertEqual(app.launch_command(frozen=True, platform="linux"),
+                             [str(Path("/opt/simple-ytdlp/simple-ytdlp"))])
         cmd = app.launch_command(frozen=False, platform="linux")
         self.assertEqual(cmd[0], app.sys.executable)
         self.assertTrue(cmd[1].endswith("simple-ytdlp.py"))
+        self.assertTrue(Path(cmd[1]).exists(), "the launcher next to the package")
 
     def test_linux_desktop_entry(self):
         cmd = ["/opt/My Apps/simple-ytdlp"]
@@ -807,79 +809,3 @@ class AutostartAndTray(unittest.TestCase):
             lock = app.InstanceLock(squatter.getsockname()[1])
             self.assertTrue(lock.claim())                              # nobody answers like simple-ytdlp
             self.assertIsNone(lock.sock)
-
-    def fake_pystray(self, fail=False):
-        done = threading.Event()
-
-        class Icon:
-            def __init__(self, name, image, title, menu):
-                if fail:
-                    raise RuntimeError("no tray")
-                self.name, self.image, self.title, self.menu, self.notes = name, image, title, menu, []
-
-            def run(self):
-                done.wait(5)
-
-            def notify(self, text, title):
-                self.notes.append((title, text))
-
-            def stop(self):
-                done.set()
-
-        class Menu:
-            SEPARATOR = object()
-
-            def __init__(self, *items):
-                self.items = items
-
-        class MenuItem:
-            def __init__(self, text, action, default=False):
-                self.text, self.action, self.default = text, action, default
-
-        return mock.Mock(Icon=Icon, Menu=Menu, MenuItem=MenuItem), done
-
-    def test_the_tray_menu_opens_and_quits_through_the_tk_thread(self):
-        if app.Image is None:
-            self.skipTest("Pillow is not installed")
-        calls = []
-        window = mock.Mock(ui=lambda fn: fn(), show_window=lambda: calls.append("show"),
-                           quit_from_tray=lambda: calls.append("quit"))
-        pystray, done = self.fake_pystray()
-        self.addCleanup(done.set)
-        tray = app.Tray(window, pystray)
-        self.assertTrue(tray.start())
-        items = [i for i in tray.icon.menu.items if i is not pystray.Menu.SEPARATOR]
-        self.assertEqual([i.text for i in items], ["Open simple-ytdlp", "Quit"])
-        self.assertTrue(items[0].default, "a click on the icon opens the window")
-        items[0].action(tray.icon, items[0])
-        items[1].action(tray.icon, items[1])
-        self.assertEqual(calls, ["show", "quit"])
-        tray.set_title("42%")
-        self.assertEqual(tray.icon.title, "42%")
-        tray.notify("hello")
-        self.assertEqual(tray.icon.notes, [("simple-ytdlp", "hello")])
-        icon = tray.icon
-        tray.stop()
-        self.assertIsNone(tray.icon)
-        self.assertTrue(done.is_set())
-        self.assertIsNotNone(icon)
-
-    def test_without_pystray_or_a_tray_start_says_no(self):
-        if app.Image is None:
-            self.skipTest("Pillow is not installed")
-        pystray, done = self.fake_pystray(fail=True)
-        self.addCleanup(done.set)
-        self.assertFalse(app.Tray(mock.Mock(), pystray).start())
-        with mock.patch.object(app.Tray, "_import_pystray", return_value=None):          # not installed / unusable
-            tray = app.Tray(mock.Mock())
-            self.assertFalse(tray.start())
-            tray.set_title("x")
-            tray.notify("x")
-            tray.stop()
-
-    def test_the_done_message_goes_through_the_tray_when_there_is_one(self):
-        tray = mock.Mock(icon=object())
-        with mock.patch.object(app.subprocess, "Popen") as popen:
-            app.notify("t", "Done: 3 finished", None, tray)
-        tray.notify.assert_called_once_with("Done: 3 finished")
-        popen.assert_not_called()

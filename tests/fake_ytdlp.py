@@ -18,6 +18,7 @@ Environment
 import hashlib
 import json
 import os
+import pathlib
 import re
 import sys
 import time
@@ -41,7 +42,7 @@ if work:
 
 
 def thumb(name):
-    return "file://" + os.path.join(work, name).replace("\\", "/") if work else ""
+    return pathlib.Path(work, name).as_uri() if work else ""
 
 
 def run_info():

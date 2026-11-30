@@ -1,7 +1,7 @@
 """The Chrome extension against the real window: a Chromium with the extension loaded (Playwright) sends links
 to the running app. Covers the real popup, the popup's states, the right-click menu and the settings page.
 
-Needs Tk, a display, Playwright with its Chromium (pip install playwright && playwright install chromium);
+Needs a display for the browser, Playwright with its Chromium (pip install playwright && playwright install chromium);
 skipped otherwise.
 """
 import faulthandler
@@ -23,18 +23,18 @@ HERE = Path(__file__).resolve().parent
 FAKE = HERE / "fake_ytdlp.py"
 EXTENSION = HERE.parent / "extension"
 
-mod = root = app = driver = None
+mod = qt = app = driver = None
 answers: queue.Queue = queue.Queue()
 state = {"allow": True, "questions": []}
 _patches: list = []
 
 
 def pump(ms=50):
-    gs.pump(root, ms)
+    gs.pump(qt, ms)
 
 
 def wait(condition, timeout=30.0):
-    return gs.wait_until(root, condition, timeout)
+    return gs.wait_until(qt, condition, timeout)
 
 
 def command(line, timeout=90.0):
@@ -56,8 +56,8 @@ def command(line, timeout=90.0):
 
 
 def setUpModule():
-    global mod, root, app, driver
-    gs.require_gui()
+    global mod, qt, app, driver
+    gs.qt_app()
     if importlib.util.find_spec("playwright") is None:
         raise unittest.SkipTest("playwright is not installed (pip install playwright && playwright install chromium)")
     work = gs.scratch_dir("ext-")
@@ -76,9 +76,9 @@ def setUpModule():
         state["questions"].append(message)
         return state["allow"]
 
-    _patches.append(mock.patch.object(mod.messagebox, "askyesno", ask))
+    mod, qt, app = gs.start_app({"mode": "video", "parallel": 1, "autostart": False})
+    _patches.append(mock.patch.object(app, "ask", ask))
     _patches[-1].start()
-    mod, root, app = gs.start_app({"mode": "video", "parallel": 1, "autostart": False})
     faulthandler.dump_traceback_later(300, exit=True)
     driver = subprocess.Popen([sys.executable, str(HERE / "extension_driver.py"), str(EXTENSION)],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -101,7 +101,7 @@ def setUpModule():
             pass
         return bool(wait_for)
 
-    if not gs.wait_until(root, got_hello, 60) or driver.poll() is not None:
+    if not gs.wait_until(qt, got_hello, 60) or driver.poll() is not None:
         driver.kill()
         raise unittest.SkipTest("Chromium with the extension did not start")
     hello = wait_for[0]
@@ -118,8 +118,8 @@ def tearDownModule():
         driver.kill()
     for it in list(app.items):
         it.stop.set()
-    gs.pump(root, 200)
-    gs.close_app(root)
+    gs.pump(qt, 200)
+    gs.close_app(app)
     for p in reversed(_patches):
         p.stop()
     os.environ.pop("FAKE_YTDLP_DIR", None)

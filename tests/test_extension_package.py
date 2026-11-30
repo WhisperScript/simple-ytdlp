@@ -86,11 +86,10 @@ class Manifest(unittest.TestCase):
             self.assertLessEqual(hosts, {"127.0.0.1", "github.com"}, f"{path.name}: {hosts}")
 
     def test_ports_match_the_apps(self):
-        spec = __import__("importlib.util").util.spec_from_file_location("m", ROOT / "simple-ytdlp.py")
-        app = __import__("importlib.util").util.module_from_spec(spec)
-        spec.loader.exec_module(app)
+        code = (ROOT / "simple_ytdlp" / "core.py").read_text(encoding="utf-8")
+        first, end = map(int, re.search(r"^BRIDGE_PORTS = range\((\d+), (\d+)\)", code, re.M).groups())
         found = re.search(r"const PORTS = \[([^\]]+)\]", (EXT / "client.js").read_text(encoding="utf-8")).group(1)
-        self.assertEqual([int(p) for p in found.split(",")], list(app.BRIDGE_PORTS))
+        self.assertEqual([int(p) for p in found.split(",")], list(range(first, end)))
 
 
 class StorePackage(unittest.TestCase):

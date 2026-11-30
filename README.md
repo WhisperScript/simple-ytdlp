@@ -159,8 +159,8 @@ window*).
 | | Close button | Open it again | Quit for real |
 |---|---|---|---|
 | **Windows** | the window goes to the tray (the icons next to the clock; maybe behind the small arrow) | click the tray icon | right-click the tray icon → **Quit** |
-| **Mac** | the window hides, the program stays in the Dock | click its Dock icon | **⌘Q** |
-| **Linux** | the window is minimized (and shows a tray icon on desktops that have one) | click it in the taskbar or tray | **File → Quit** or the tray menu |
+| **Mac** | the window hides; the program stays in the Dock and shows an icon in the menu bar | click its Dock icon, or the menu-bar icon → **Open** | **⌘Q** or the menu-bar icon → **Quit** |
+| **Linux** | the window goes to the tray (on desktops without tray icons it is minimized instead) | click the tray icon (or the window in the taskbar) | **File → Quit** or the tray menu |
 
 Starting the program again while it runs just brings its window to the front. Choose *Quit the app* for the close button
 if you want the old behaviour (it asks first while downloads are running). *Start with the computer* uses the system's
@@ -388,17 +388,19 @@ dropdown in the settings. Without links, or with `--gui`, the window opens.
 
 ### Run it from the script
 
-A single file. With [uv](https://docs.astral.sh/uv/) the machine needs **nothing** except uv itself - Python, the
-packages and ffmpeg are fetched on first start and kept in a cache. yt-dlp and deno are downloaded into the user
-data folder.
+The starter `simple-ytdlp.py` and the folder `simple_ytdlp/` next to it. With [uv](https://docs.astral.sh/uv/) the
+machine needs **nothing** except uv itself - Python, the packages (Qt for the window) and ffmpeg are fetched on first
+start and kept in a cache. yt-dlp and deno are downloaded into the user data folder.
 
 1. Install uv - macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`,
    Windows (PowerShell): `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`. Then open a new terminal.
-2. Copy `simple-ytdlp.py` over and start it: `uv run simple-ytdlp.py`
-   (on macOS/Linux after `chmod +x simple-ytdlp.py` also `./simple-ytdlp.py` - the shebang line calls uv).
+2. Get the code (`git clone https://github.com/WhisperScript/simple-ytdlp`, or **Code → Download ZIP** on GitHub)
+   and start it in that folder: `uv run simple-ytdlp.py`
+   (on macOS/Linux also `./simple-ytdlp.py` - the shebang line calls uv).
 
-Without uv, an existing Python works too: `pip install imageio-ffmpeg certifi sv-ttk darkdetect pillow tkinterdnd2 pystray` (pystray: tray icon, not needed on a Mac), then
-`python3 simple-ytdlp.py`. On Linux you may need `sudo apt install python3-tk` for the window.
+Without uv, an existing Python (3.10 or newer for the window) works too:
+`pip install PySide6-Essentials imageio-ffmpeg certifi`, then `python3 simple-ytdlp.py`. The command line alone
+needs neither Qt nor a display.
 
 ### What happens automatically
 
@@ -417,11 +419,17 @@ Without uv, an existing Python works too: `pip install imageio-ffmpeg certifi sv
 ### Tests
 
     python -m pip install pyflakes
-    python -m pyflakes simple-ytdlp.py tests docs extension
+    python -m pyflakes simple-ytdlp.py simple_ytdlp tests docs extension
     python -m unittest discover -s tests -v
 
+The code: `simple-ytdlp.py` only starts the program. `simple_ytdlp/core.py` is everything without a window (settings,
+yt-dlp arguments and output parsing, queue and history files, the browser extension's endpoint, autostart, updates),
+`simple_ytdlp/cli.py` the command line, and `simple_ytdlp/gui/` the window, built with Qt (PySide6): `window.py` (the
+main window and what happens in it), `queue.py` (the painted download cards), `dialogs.py`, `theme.py` (colours,
+light/dark, icon).
+
 - `tests/test_core.py` - the parts without a window (argument building, parsers, resume helpers, queue storage, ...).
-- `tests/test_gui.py` - the real window, driven with a fake yt-dlp (`tests/fake_ytdlp.py`): the virtual list,
+- `tests/test_gui.py` - the real window, driven with a fake yt-dlp (`tests/fake_ytdlp.py`): the list,
   selection and keys, menus, pause/resume, automatic retries, options, persistence.
 - `tests/test_resume_e2e.py` - the real yt-dlp against a local HTTP server that supports Range requests, throttles
   and drops connections; every finished file must be bit-identical to the source.
@@ -429,22 +437,23 @@ Without uv, an existing Python works too: `pip install imageio-ffmpeg certifi sv
 - `tests/test_extension_package.py`, `tests/test_extension_e2e.py` - the browser extension: manifest and permissions,
   and a real Chromium (Playwright) with the extension loaded that clicks the real popup against the running window.
 
-The window tests need Tk, sv-ttk, Pillow and a display (`pip install sv-ttk pillow yt-dlp imageio-ffmpeg tkinterdnd2`; on Linux
-`sudo apt install python3-tk xvfb` and `xvfb-run -a python -m unittest discover -s tests -v`) and skip themselves
-otherwise. They use a temporary data folder, never your real settings. They run on every pull request
-(`.github/workflows/ci.yml`: `test` on Python 3.9 and 3.12, `gui` under a virtual display).
+The window tests need PySide6 (`pip install PySide6-Essentials yt-dlp imageio-ffmpeg pillow`) and skip themselves
+without it. They need no display: the window is rendered off screen (Qt's `offscreen` platform; set
+`QT_QPA_PLATFORM=xcb` or similar to watch them). They use a temporary data folder, never your real settings. They run
+on every pull request (`.github/workflows/ci.yml`: `test` on Python 3.9 and 3.12 for the core, `gui` on Linux,
+`gui-desktop` on Windows and macOS).
 
 ### Screenshots
 
 The pictures in this README are generated by `docs/make_screenshots.py` (made-up downloads, light and dark,
-with call-outs) - run it again after changing the look:
+with call-outs) - run it again after changing the look (needs PySide6 and Pillow, no display):
 
-    xvfb-run -a -s "-screen 0 1800x1100x24" python docs/make_screenshots.py
+    python docs/make_screenshots.py
 
 ### The browser extension
 
 The extension lives in `extension/` (Manifest V3, no build step, no dependencies). The app side is the `Bridge` class in
-`simple-ytdlp.py`: a tiny HTTP endpoint on `127.0.0.1:17653-17657` (`POST /v1/status`, `POST /v1/add`) that only accepts
+`simple_ytdlp/core.py`: a tiny HTTP endpoint on `127.0.0.1:17653-17657` (`POST /v1/status`, `POST /v1/add`) that only accepts
 requests whose `Origin` is a browser extension and whose `Host` is its own address, and that asks the user once per
 extension. Run the browser test with `pip install playwright && playwright install chromium`, then
 `xvfb-run -a python -m unittest tests.test_extension_e2e -v`.
@@ -463,12 +472,14 @@ The workflow [.github/workflows/build.yml](.github/workflows/build.yml) builds W
 Intel) and Linux. Started by hand (**Actions → Build → Run workflow**) without a tag it only produces downloadable
 artifacts. Locally, e.g. on Windows:
 
-    pip install pyinstaller imageio-ffmpeg certifi sv-ttk darkdetect pillow tkinterdnd2 pystray
+    pip install pyinstaller PySide6-Essentials imageio-ffmpeg certifi pillow
     python simple-ytdlp.py --make-icons build-assets
-    pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --collect-all sv_ttk --collect-all tkinterdnd2 --collect-submodules pystray simple-ytdlp.py
+    pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+    dist\simple-ytdlp.exe --self-test
 
-(The icon is drawn by the program itself. On macOS leave out `--onefile` and use `icon.icns`; on Linux no icon is
-embedded.)
+(The icon files are drawn by the program itself - that is all Pillow is needed for. On macOS leave out `--onefile` and
+use `icon.icns`; on Linux no icon is embedded. `--self-test` opens the packaged window off screen once and reports
+through its exit code whether that worked; the workflow runs it on every system.)
 
 ### Publishing a release
 

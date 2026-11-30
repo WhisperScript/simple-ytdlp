@@ -8,17 +8,13 @@ below. They keep their own licenses; follow the links for the full texts and the
 
 | Component | License | Where |
 |---|---|---|
-| Python and its standard library (including Tcl/Tk) | PSF License; Tcl/Tk license (BSD-style) | https://docs.python.org/3/license.html, https://www.tcl.tk/software/tcltk/license.html |
+| Python and its standard library | PSF License | https://docs.python.org/3/license.html |
 | PyInstaller (packages the program) | GPL-2.0-or-later with an exception that allows distributing the packaged programs under any license | https://github.com/pyinstaller/pyinstaller/blob/develop/COPYING.txt |
-| sv-ttk (window theme) | MIT | https://github.com/rdbende/Sun-Valley-ttk-theme |
-| darkdetect (dark mode detection) | BSD-3-Clause | https://github.com/albertosottile/darkdetect |
-| Pillow (thumbnails, icons) | MIT-CMU (HPND) | https://github.com/python-pillow/Pillow |
+| **Qt 6** (the window: Qt Core, Gui, Widgets and their plugins) | **LGPL-3.0** | https://www.qt.io/licensing/open-source-lgpl-obligations, source: https://download.qt.io/official_releases/qt/ |
+| PySide6 and Shiboken6 (Qt for Python) | LGPL-3.0 | https://doc.qt.io/qtforpython-6/licenses.html, source: https://code.qt.io/cgit/pyside/pyside-setup.git/ |
+| Libraries that come with Qt (ICU, FreeType, HarfBuzz, libpng, libjpeg-turbo, zlib, PCRE2, double-conversion and others) | permissive licenses (Unicode, FTL, MIT, libpng, IJG/BSD, zlib, BSD) | https://doc.qt.io/qt-6/licenses-used-in-qt.html |
 | certifi (certificate bundle) | MPL-2.0 | https://github.com/certifi/python-certifi |
-| tkinterdnd2 (drag and drop) | MIT | https://github.com/Eliav2/tkinterdnd2 |
 | imageio-ffmpeg (Python wrapper) | BSD-2-Clause | https://github.com/imageio/imageio-ffmpeg |
-| pystray (tray icon; Windows and Linux programs only) | LGPL-3.0 | https://github.com/moses-palmer/pystray |
-| python-xlib (tray icon on Linux) | LGPL-2.1-or-later | https://github.com/python-xlib/python-xlib |
-| six (needed by pystray) | MIT | https://github.com/benjaminp/six |
 | **FFmpeg** (static build shipped by imageio-ffmpeg) | **GPL-3.0-or-later** (built with `--enable-gpl --enable-version3`) | https://ffmpeg.org/, build: https://johnvansickle.com/ffmpeg/ |
 
 ## Downloaded by the app when you use it
@@ -28,11 +24,13 @@ below. They keep their own licenses; follow the links for the full texts and the
 | yt-dlp (does the downloading) | Unlicense (public domain) | https://github.com/yt-dlp/yt-dlp |
 | FFmpeg build with ffprobe (Tools → Get ffmpeg tools) | GPL-3.0-or-later | https://github.com/yt-dlp/FFmpeg-Builds |
 
-## About the LGPL libraries (pystray, python-xlib)
+## About the LGPL libraries (Qt, PySide6)
 
-They are included unmodified. You may replace them with your own version: the complete source of simple-ytdlp is in this
-repository, and the README ("Building the programs") shows how to build the program with a different version of
-these libraries.
+Qt and PySide6 are included unmodified, as separate library files that the program loads when it starts (on Windows
+and Linux the single-file program unpacks them into a temporary folder; in the Mac app they are inside
+`simple-ytdlp.app/Contents`). You may replace them with your own versions: the complete source of simple-ytdlp is in
+this repository, and the README ("Building the programs") shows how to build the program with any version of these
+libraries - or run it from the source with the PySide6 of your choice ("Run it from the script").
 
 ## About FFmpeg
 

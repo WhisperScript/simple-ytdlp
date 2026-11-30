@@ -9,8 +9,9 @@ permissions:
   contents: read
 
 jobs:
+  # The core without the window: these also run on the oldest Python the command line supports.
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04                    # newer runner images no longer offer Python 3.9
     strategy:
       fail-fast: false
       matrix:
@@ -21,28 +22,56 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Lint (pyflakes)
-        run: python -m pip install pyflakes && python -m pyflakes simple-ytdlp.py tests docs extension
-      - name: Unit tests (the window tests skip themselves without a display)
+        run: python -m pip install pyflakes && python -m pyflakes simple-ytdlp.py simple_ytdlp tests docs extension
+      - name: Unit tests (the window tests skip themselves without Qt)
         run: python -m unittest discover -s tests -v
 
-  # The real window under a virtual display: queue, selection, pause/resume, automatic retries (fake yt-dlp)
-  # and the end-to-end resume tests against a local HTTP server (real yt-dlp).
+  # The real window, off screen: queue, selection, pause/resume, automatic retries (fake yt-dlp) and the
+  # end-to-end resume tests against a local HTTP server (real yt-dlp).
   gui:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: System packages (Tk, virtual display, a font)
-        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb fonts-dejavu-core
+      - name: System packages (what Qt loads, a font)
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 fonts-dejavu-core
       - name: Dependencies
-        run: python -m pip install sv-ttk pillow darkdetect certifi yt-dlp imageio-ffmpeg tkinterdnd2
+        run: python -m pip install PySide6-Essentials pillow certifi yt-dlp imageio-ffmpeg
       - name: Window tests
-        run: xvfb-run -a -s "-screen 0 1280x1024x24" python -X faulthandler -m unittest discover -s tests -v
+        run: python -X faulthandler -m unittest discover -s tests -v
       - name: README screenshots still build
-        run: xvfb-run -a -s "-screen 0 1800x1100x24" python docs/make_screenshots.py dark
+        run: python docs/make_screenshots.py dark
+      - name: The program starts from the source
+        run: python simple-ytdlp.py --self-test
+
+  # The same window tests on the other two systems.
+  gui-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      # Windows runners have a desktop: the tests use the real window system there (real fonts, real tray)
+      QT_QPA_PLATFORM: ${{ matrix.os == 'windows-latest' && 'windows' || 'offscreen' }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Dependencies
+        run: python -m pip install PySide6-Essentials pillow certifi yt-dlp imageio-ffmpeg
+      - name: Window tests
+        run: python -X faulthandler -m unittest -v tests.test_core tests.test_gui tests.test_resume_e2e
+      - name: The program starts from the source
+        run: python simple-ytdlp.py --self-test
 
   # The browser extension in a real Chromium: the toolbar popup, the right-click menu and the settings page talk to
   # the running window.
@@ -54,13 +83,15 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: System packages (Tk, virtual display, a font)
-        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb fonts-dejavu-core
+      - name: System packages (what Qt loads, a virtual display for the browser, a font)
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 xvfb fonts-dejavu-core
       - name: Dependencies
-        run: python -m pip install sv-ttk pillow darkdetect certifi playwright
+        run: python -m pip install PySide6-Essentials pillow certifi playwright
       - name: Chromium
         run: python -m playwright install --with-deps chromium
       - name: Extension tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: xvfb-run -a -s "-screen 0 1280x1024x24" python -X faulthandler -m unittest -v tests.test_extension_package tests.test_extension_e2e
       - name: Web Store pictures still build
         run: xvfb-run -a -s "-screen 0 1800x1100x24" python extension/store/make_assets.py
