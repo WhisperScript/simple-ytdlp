@@ -950,6 +950,7 @@ class InstalledKinds(unittest.TestCase):
             app.cleanup_old_versions()                                 # what the new version does when it starts
             self.assertFalse(old.exists())
 
+    @unittest.skipIf(sys.platform == "win32", "writes a Linux desktop entry")
     def test_an_appimage_puts_itself_into_the_application_menu(self):
         image = self.tmp / "My Apps" / "simple-ytdlp-x86_64.AppImage"
         mount = self.tmp / "mount"
