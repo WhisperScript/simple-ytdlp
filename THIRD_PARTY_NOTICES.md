@@ -13,6 +13,8 @@ below. They keep their own licenses; follow the links for the full texts and the
 | **Qt 6** (the window: Qt Core, Gui, Widgets and their plugins) | **LGPL-3.0** | https://www.qt.io/licensing/open-source-lgpl-obligations, source: https://download.qt.io/official_releases/qt/ |
 | PySide6 and Shiboken6 (Qt for Python) | LGPL-3.0 | https://doc.qt.io/qtforpython-6/licenses.html, source: https://code.qt.io/cgit/pyside/pyside-setup.git/ |
 | Libraries that come with Qt (ICU, FreeType, HarfBuzz, libpng, libjpeg-turbo, zlib, PCRE2, double-conversion and others) | permissive licenses (Unicode, FTL, MIT, libpng, IJG/BSD, zlib, BSD) | https://doc.qt.io/qt-6/licenses-used-in-qt.html |
+| Inno Setup (the Windows installer and uninstaller) | Inno Setup License (permissive, modified BSD) | https://jrsoftware.org/files/is/license.txt |
+| AppImage runtime (starts the Linux AppImage) | MIT | https://github.com/AppImage/type2-runtime |
 | certifi (certificate bundle) | MPL-2.0 | https://github.com/certifi/python-certifi |
 | imageio-ffmpeg (Python wrapper) | BSD-2-Clause | https://github.com/imageio/imageio-ffmpeg |
 | **FFmpeg** (static build shipped by imageio-ffmpeg) | **GPL-3.0-or-later** (built with `--enable-gpl --enable-version3`) | https://ffmpeg.org/, build: https://johnvansickle.com/ffmpeg/ |

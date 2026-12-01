@@ -126,7 +126,7 @@ class Tray:
 class App(QMainWindow):
     """The main window: link input, download queue, history and log."""
 
-    NOTICE_ORDER = ("setup-error", "setup", "disk", "schedule", "restore", "update", "background")
+    NOTICE_ORDER = ("setup-error", "setup", "disk", "schedule", "restore", "update", "background", "installer")
     STALL_SECONDS = 1.5
     _call = Signal(object)                     # carries a function from a worker thread to the window's thread
 
@@ -213,6 +213,7 @@ class App(QMainWindow):
         self._start_stall_watch()
         self._startup_tools()
         threading.Thread(target=self._check_app_update, daemon=True).start()
+        self._offer_installer()
 
     # ------------------------------------------------------------ threads and timers
 
@@ -2316,10 +2317,11 @@ class App(QMainWindow):
             self.show_window()                 # the question about running downloads needs a window
         self.on_close()
 
-    def on_close(self) -> None:
-        """Quit: ask first while downloads run, and stop their yt-dlp/ffmpeg processes."""
+    def on_close(self, ask: bool = True) -> None:
+        """Quit: ask first while downloads run (not when an installer needs the program gone), and stop their
+        yt-dlp/ffmpeg processes."""
         running = [it for it in self.items if it.status == "downloading"]
-        if running and not self.ask(
+        if running and ask and not self.ask(
                 "Quit", f"{len(running)} download(s) are still running. Pause them and quit?\n"
                         "They continue where they stopped the next time you start the app."):
             return
@@ -2413,6 +2415,18 @@ class App(QMainWindow):
                 self.ui(done)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _offer_installer(self) -> None:
+        """The single-file program says once that there is an installed kind now (it starts much faster)."""
+        url = core.installer_offer()
+        if not url or self.cfg.get("installer_hint"):
+            return
+        self.cfg["installer_hint"] = True
+        core.save_settings({"installer_hint": True})
+        what = "an installer" if core.IS_WINDOWS else "an AppImage"
+        self.set_notice("installer", f"New: {APP_NAME} is available as {what}. It starts much faster than this "
+                                     "single-file version; your settings, queue and history are kept.",
+                        actions=[("Download it", lambda: webbrowser.open(url))])
 
     def _check_app_update(self) -> None:       # newer release on GitHub? (silent if not)
         found = core.check_app_update()

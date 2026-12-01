@@ -82,44 +82,133 @@ jobs:
       - name: App icon (png, ico, icns)
         run: python simple-ytdlp.py --make-icons build-assets
 
-      - name: Build (Windows - single file)
+      # Every system gets the program in the form that is usual there - an installer on Windows, a disk image on a
+      # Mac, an AppImage on Linux - built from a folder that PyInstaller writes (dist-dir). Windows and Linux also
+      # still get the single-file program: older versions update themselves with it.
+      - name: Build (Windows - folder for the installer, single file)
         if: matrix.name == 'windows'
-        run: pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+        shell: bash
+        run: |
+          pyinstaller --windowed --name simple-ytdlp --distpath dist-dir --workpath build-dir --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+          pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
 
-      - name: Build (Linux - single file)
+      - name: Build (Linux - folder for the AppImage, single file)
         if: matrix.name == 'linux'
-        run: pyinstaller --onefile --windowed --name simple-ytdlp --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+        run: |
+          pyinstaller --windowed --name simple-ytdlp --distpath dist-dir --workpath build-dir --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+          pyinstaller --onefile --windowed --name simple-ytdlp --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
 
       - name: Build (macOS - .app bundle)
         if: startsWith(matrix.name, 'macos')
         run: pyinstaller --windowed --name simple-ytdlp --icon build-assets/icon.icns --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
 
       # The packaged program opens its window off screen and paints it once - a build that cannot start fails here.
-      - name: The packaged program starts (Windows)
+      - name: The packaged programs start (Windows)
         if: matrix.name == 'windows'
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath dist/simple-ytdlp.exe -ArgumentList '--self-test' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
+          foreach ($exe in 'dist/simple-ytdlp.exe', 'dist-dir/simple-ytdlp/simple-ytdlp.exe') {
+            $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "${exe}: self-test failed with exit code $($p.ExitCode)" }
+          }
 
-      - name: The packaged program starts (Linux)
+      - name: The packaged programs start (Linux)
         if: matrix.name == 'linux'
-        run: dist/simple-ytdlp --self-test
+        run: dist/simple-ytdlp --self-test && dist-dir/simple-ytdlp/simple-ytdlp --self-test
 
       - name: The packaged program starts (macOS)
         if: startsWith(matrix.name, 'macos')
         run: dist/simple-ytdlp.app/Contents/MacOS/simple-ytdlp --self-test
 
-      - name: Package (Windows)
+      - name: Installer (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = if ($env:TAG) { $env:TAG.TrimStart('v') } else { '0.0' }
+          & $iscc "/DAppVersion=$version" packaging\windows\simple-ytdlp.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-Item simple-ytdlp-setup.exe
+
+      # The installer for real, on this machine: install, start, update over the running program (it has to
+      # quit and come back by itself), uninstall.
+      - name: The installer installs, updates a running program and uninstalls (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\simple-ytdlp"
+          $app = "$dir\simple-ytdlp.exe"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Setup($arguments) {
+            $p = Start-Process -FilePath .\simple-ytdlp-setup.exe -ArgumentList $arguments -PassThru
+            if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "the setup did not finish" }
+            if ($p.ExitCode -ne 0) { throw "the setup failed with exit code $($p.ExitCode)" }
+          }
+          function Running { [bool](Get-Process simple-ytdlp -ErrorAction SilentlyContinue) }
+          function WaitFor($what, $condition) {
+            foreach ($i in 1..60) { if (& $condition) { return }; Start-Sleep -Milliseconds 500 }
+            throw "timed out waiting for: $what"
+          }
+
+          Setup '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+          if (-not (Test-Path $app)) { throw "not installed to $dir" }
+          if (Running) { throw "a plain silent install must not start the program" }
+          $p = Start-Process -FilePath $app -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installed program: self-test failed with exit code $($p.ExitCode)" }
+
+          Start-Process -FilePath $app -ArgumentList '--background'
+          WaitFor 'the program to start' { Running }
+          Start-Sleep -Seconds 6
+          $first = (Get-Process simple-ytdlp | Sort-Object StartTime | Select-Object -First 1).Id
+          Setup '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RELAUNCH=1'
+          WaitFor 'the updated program to come back' { Running }
+          if (Get-Process -Id $first -ErrorAction SilentlyContinue) { throw "the old program was not stopped" }
+          Start-Sleep -Seconds 6
+          if (-not (Get-ItemProperty $run -Name simple-ytdlp -ErrorAction SilentlyContinue)) {
+            throw "the installed program did not register 'Start with the computer'"
+          }
+
+          $p = Start-Process -FilePath $app -ArgumentList '--quit' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--quit failed with exit code $($p.ExitCode)" }
+          WaitFor 'the program to quit' { -not (Running) }
+
+          Start-Process -FilePath "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+          WaitFor 'the uninstaller to remove the program' { -not (Test-Path $app) }
+          WaitFor 'the autostart entry to go' { -not (Get-ItemProperty $run -Name simple-ytdlp -ErrorAction SilentlyContinue) }
+
+      - name: AppImage (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          packaging/linux/make_appimage.sh dist-dir/simple-ytdlp build-assets/icon.png simple-ytdlp-x86_64.AppImage appimagetool
+          rm appimagetool
+          ./simple-ytdlp-x86_64.AppImage --appimage-extract-and-run --self-test
+
+      - name: Disk image (macOS)
+        if: startsWith(matrix.name, 'macos')
+        run: |
+          mkdir dmg && cp -R dist/simple-ytdlp.app dmg/ && ln -s /Applications dmg/Applications
+          for attempt in 1 2 3; do      # hdiutil sometimes finds the volume busy on build machines
+            hdiutil create -volname simple-ytdlp -srcfolder dmg -ov -format UDZO simple-ytdlp-${{ matrix.name }}.dmg && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 5
+          done
+          hdiutil verify simple-ytdlp-${{ matrix.name }}.dmg
+
+      - name: Package (Windows - the single-file program)
         if: matrix.name == 'windows'
         shell: pwsh
         run: Compress-Archive -Path dist/simple-ytdlp.exe -DestinationPath simple-ytdlp-windows.zip
 
-      - name: Package (macOS)
+      - name: Package (macOS - the zip the program updates itself with)
         if: startsWith(matrix.name, 'macos')
         run: cd dist && zip -ry ../simple-ytdlp-${{ matrix.name }}.zip simple-ytdlp.app
 
-      - name: Package (Linux)
+      - name: Package (Linux - the single-file program)
         if: matrix.name == 'linux'
         run: cd dist && tar czf ../simple-ytdlp-linux.tar.gz simple-ytdlp
 

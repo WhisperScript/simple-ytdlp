@@ -809,3 +809,167 @@ class Autostart(unittest.TestCase):
             lock = app.InstanceLock(squatter.getsockname()[1])
             self.assertTrue(lock.claim())                              # nobody answers like simple-ytdlp
             self.assertIsNone(lock.sock)
+
+    def test_an_installer_can_ask_the_running_program_to_quit(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        self.assertTrue(app.InstanceLock(port).ask_to_quit(wait=1.0), "nothing runs: nothing to wait for")
+        running = app.InstanceLock(port)
+        self.assertTrue(running.claim())
+        self.addCleanup(running.release)
+        asked = []
+        running.on_quit = lambda: (asked.append(1), threading.Timer(0.5, running.release).start())
+        self.assertTrue(app.InstanceLock(port).ask_to_quit(wait=10.0))
+        self.assertEqual(asked, [1], "asked once, then only watched")
+        stubborn = app.InstanceLock(port)
+        self.assertTrue(stubborn.claim())
+        self.addCleanup(stubborn.release)
+        self.assertFalse(app.InstanceLock(port).ask_to_quit(wait=1.0), "it did not go away in time")
+        with socket.socket() as squatter:                              # a foreign program on the port
+            squatter.bind(("127.0.0.1", 0))
+            squatter.listen(1)
+            self.assertTrue(app.InstanceLock(squatter.getsockname()[1]).ask_to_quit(wait=3.0))
+
+
+class InstalledKinds(unittest.TestCase):
+    """The program comes as an installer (Windows), an AppImage (Linux), an app (Mac) and as a single file; each
+    kind updates itself with its own file."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def frozen(self, exe, unpacked, platform="linux", windows=False, env=None):
+        """Pretend to be a packaged program at exe whose files are in unpacked."""
+        patches = [mock.patch.object(app.sys, "frozen", True, create=True),
+                   mock.patch.object(app.sys, "executable", str(exe)),
+                   mock.patch.object(app.sys, "_MEIPASS", str(unpacked), create=True),
+                   mock.patch.object(app.sys, "platform", platform),
+                   mock.patch.object(app, "IS_WINDOWS", windows),
+                   mock.patch.dict(app.os.environ, env or {})]
+        if not env:
+            patches.append(mock.patch.dict(app.os.environ, {"APPIMAGE": "", "APPDIR": ""}))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_run_from_the_source(self):
+        self.assertEqual(app.install_kind(), "source")
+        self.assertFalse(app.can_self_update())
+        self.assertEqual(app.installer_offer(), "")
+
+    def test_the_installed_windows_program_updates_with_the_setup(self):
+        folder = self.tmp / "Programs" / "simple-ytdlp"
+        (folder / "_internal").mkdir(parents=True)
+        self.frozen(folder / "simple-ytdlp.exe", folder / "_internal", "win32", True)
+        self.assertEqual(app.install_kind(), "setup")
+        self.assertEqual(app._release_asset_name(), "simple-ytdlp-setup.exe")
+        self.assertEqual(app.installer_offer(), "", "it is installed already")
+
+    def test_the_single_file_windows_program_keeps_its_zip_and_points_to_the_installer(self):
+        (self.tmp / "Temp" / "_MEI1234").mkdir(parents=True)
+        self.frozen(self.tmp / "Downloads" / "simple-ytdlp.exe", self.tmp / "Temp" / "_MEI1234", "win32", True)
+        self.assertEqual(app.install_kind(), "portable")
+        self.assertEqual(app._release_asset_name(), "simple-ytdlp-windows.zip")
+        self.assertTrue(app.installer_offer().endswith("/releases/latest/download/simple-ytdlp-setup.exe"))
+
+    def test_an_appimage_is_the_file_the_user_has_not_its_mount(self):
+        image = self.tmp / "Apps" / "simple-ytdlp-x86_64.AppImage"
+        mount = self.tmp / "mount"
+        self.frozen(mount / "app" / "simple-ytdlp", mount / "app" / "_internal",
+                    env={"APPIMAGE": str(image), "APPDIR": str(mount)})
+        self.assertEqual(app.install_kind(), "appimage")
+        self.assertEqual(app.program_path(), image)
+        self.assertEqual(app.launch_command(), [str(image)])
+        with mock.patch.object(app, "_machine", return_value="x64"):
+            self.assertEqual(app._release_asset_name(), "simple-ytdlp-x86_64.AppImage")
+        with mock.patch.object(app, "_machine", return_value="arm64"):
+            self.assertIsNone(app._release_asset_name())
+
+    def test_the_single_file_linux_program_and_the_mac_app(self):
+        self.frozen(self.tmp / "simple-ytdlp", self.tmp / "_MEIabc")
+        self.assertEqual((app.install_kind(), app._release_asset_name()), ("portable", "simple-ytdlp-linux.tar.gz"))
+        with mock.patch.object(app, "_machine", return_value="x64"):
+            self.assertTrue(app.installer_offer().endswith("simple-ytdlp-x86_64.AppImage"))
+        bundle = self.tmp / "Applications" / "simple-ytdlp.app"
+        with mock.patch.object(app.sys, "platform", "darwin"), \
+                mock.patch.object(app.sys, "executable", str(bundle / "Contents" / "MacOS" / "simple-ytdlp")):
+            self.assertEqual(app.install_kind(), "app")
+            self.assertEqual(app.program_path(), bundle)
+            self.assertEqual(app.installer_offer(), "")
+
+    def update(self, name, data=b"new version"):
+        import hashlib
+        return {"version": "9.9", "asset_name": name, "asset_url": "https://example.invalid/" + name,
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+
+    def test_updating_the_installed_program_runs_the_setup_without_questions(self):
+        folder = self.tmp / "Programs" / "simple-ytdlp"
+        (folder / "_internal").mkdir(parents=True)
+        self.frozen(folder / "simple-ytdlp.exe", folder / "_internal", "win32", True)
+        started = []
+        with mock.patch.object(app, "data_dir", return_value=self.tmp / "data"), \
+                mock.patch.object(app, "_fetch", lambda url, dest, log: dest.write_bytes(b"new version")), \
+                mock.patch.object(app.subprocess, "Popen", lambda cmd, **kw: started.append(cmd)):
+            self.assertTrue(app.install_app_update(self.update("simple-ytdlp-setup.exe"), log=lambda m: None))
+        self.assertEqual(len(started), 1)
+        self.assertEqual(Path(started[0][0]), self.tmp / "data" / "update" / "simple-ytdlp-setup.exe")
+        self.assertEqual(started[0][1:], ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1"])
+        self.assertTrue(Path(started[0][0]).exists(), "the setup must still be there when it runs")
+
+    def test_a_setup_with_a_wrong_checksum_is_not_run(self):
+        folder = self.tmp / "Programs" / "simple-ytdlp"
+        (folder / "_internal").mkdir(parents=True)
+        self.frozen(folder / "simple-ytdlp.exe", folder / "_internal", "win32", True)
+        with mock.patch.object(app, "data_dir", return_value=self.tmp / "data"), \
+                mock.patch.object(app, "_fetch", lambda url, dest, log: dest.write_bytes(b"tampered")), \
+                mock.patch.object(app.subprocess, "Popen") as popen:
+            self.assertFalse(app.install_app_update(self.update("simple-ytdlp-setup.exe"), log=lambda m: None))
+        popen.assert_not_called()
+
+    @unittest.skipIf(sys.platform == "win32", "replaces a file the way Linux does")
+    def test_updating_an_appimage_replaces_the_file_and_starts_it(self):
+        image = self.tmp / "Apps" / "simple-ytdlp-x86_64.AppImage"
+        image.parent.mkdir()
+        image.write_bytes(b"old version")
+        mount = self.tmp / "mount"
+        self.frozen(mount / "app" / "simple-ytdlp", mount / "app" / "_internal",
+                    env={"APPIMAGE": str(image), "APPDIR": str(mount)})
+        started = []
+        with mock.patch.object(app, "data_dir", return_value=self.tmp / "data"), \
+                mock.patch.object(app, "_machine", return_value="x64"), \
+                mock.patch.object(app, "_fetch", lambda url, dest, log: dest.write_bytes(b"new version")), \
+                mock.patch.object(app.subprocess, "Popen", lambda cmd, **kw: started.append(cmd)):
+            self.assertTrue(app.install_app_update(self.update("simple-ytdlp-x86_64.AppImage"), log=lambda m: None))
+            self.assertEqual(image.read_bytes(), b"new version")
+            self.assertTrue(image.stat().st_mode & 0o100, "it must be executable")
+            self.assertEqual(started, [[str(image)]])
+            old = image.with_name(image.name + ".old")
+            self.assertEqual(old.read_bytes(), b"old version")
+            app.cleanup_old_versions()                                 # what the new version does when it starts
+            self.assertFalse(old.exists())
+
+    def test_an_appimage_puts_itself_into_the_application_menu(self):
+        image = self.tmp / "My Apps" / "simple-ytdlp-x86_64.AppImage"
+        mount = self.tmp / "mount"
+        mount.mkdir()
+        (mount / "simple-ytdlp.png").write_bytes(b"png")
+        home = self.tmp / "home"
+        env = {"APPIMAGE": str(image), "APPDIR": str(mount), "XDG_DATA_HOME": ""}
+        with mock.patch.dict(app.os.environ, env):
+            self.assertTrue(app.integrate_desktop(home))
+            entry = home / ".local" / "share" / "applications" / "simple-ytdlp.desktop"
+            text = entry.read_text()
+            self.assertIn(f'Exec="{image}"', text)
+            self.assertIn(f"TryExec={image}", text, "the entry hides itself when the file is deleted")
+            self.assertIn("Icon=simple-ytdlp", text)
+            self.assertTrue((home / ".local/share/icons/hicolor/256x256/apps/simple-ytdlp.png").exists())
+            self.assertFalse(app.integrate_desktop(home), "nothing to do the second time")
+            moved = {**env, "APPIMAGE": str(self.tmp / "elsewhere.AppImage")}
+            with mock.patch.dict(app.os.environ, moved):
+                self.assertTrue(app.integrate_desktop(home))
+                self.assertIn("elsewhere.AppImage", entry.read_text())
+        with mock.patch.dict(app.os.environ, {"APPIMAGE": "", "APPDIR": ""}):
+            self.assertFalse(app.integrate_desktop(self.tmp / "other"))
+            self.assertFalse((self.tmp / "other").exists())

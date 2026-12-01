@@ -24,6 +24,7 @@ from pathlib import Path
 
 __version__ = "dev"          # the release workflow replaces this with the git tag (v1.2 -> "1.2")
 IS_MAC = sys.platform == "darwin"
+IS_WINDOWS = os.name == "nt"
 REPO = "WhisperScript/simple-ytdlp"  # GitHub repo that hosts the releases (used for the update hint)
 
 APP_NAME = "simple-ytdlp"
@@ -259,9 +260,47 @@ def _version_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", v))
 
 
+SETUP_ASSET = "simple-ytdlp-setup.exe"          # the Windows installer
+APPIMAGE_ASSET = "simple-ytdlp-x86_64.AppImage"
+
+
+def install_kind() -> str:
+    """How this copy of the program got onto the computer - it decides how it updates itself:
+    source (run with Python) | setup (Windows installer) | appimage (Linux) | app (Mac) | portable (a single
+    program file, Windows or Linux)."""
+    if not getattr(sys, "frozen", False):
+        return "source"
+    if sys.platform == "darwin":
+        return "app"
+    if os.environ.get("APPIMAGE") and os.environ.get("APPDIR"):
+        return "appimage"
+    # a single-file program unpacks itself into a temporary folder; an installed one has its files next to it
+    unpacked = Path(getattr(sys, "_MEIPASS", "") or ".").resolve()
+    if IS_WINDOWS and Path(sys.executable).resolve().parent in (unpacked, unpacked.parent):
+        return "setup"
+    return "portable"
+
+
+def program_path() -> Path:
+    """The file (or .app folder) that is this program on disk - what an update replaces and what starts it."""
+    exe = Path(sys.executable)
+    if install_kind() == "appimage":
+        return Path(os.environ["APPIMAGE"])
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        for parent in exe.parents:
+            if parent.suffix == ".app":
+                return parent
+    return exe
+
+
 def _release_asset_name() -> str | None:
     """Name of this platform's file in a release (None = no self-update for this platform)."""
-    if os.name == "nt":
+    kind = install_kind()
+    if kind == "setup":
+        return SETUP_ASSET
+    if kind == "appimage":
+        return APPIMAGE_ASSET if _machine() == "x64" else None
+    if IS_WINDOWS:
         return "simple-ytdlp-windows.zip"
     if sys.platform == "darwin":
         return "simple-ytdlp-macos.zip" if _machine() == "arm64" else "simple-ytdlp-macos-intel.zip"
@@ -325,9 +364,9 @@ def cleanup_old_versions() -> None:
     """Remove the leftovers of a previous self-update (the renamed old program)."""
     if not getattr(sys, "frozen", False):
         return
-    exe = Path(sys.executable)
-    target = exe.parents[2] if sys.platform == "darwin" else exe
+    target = program_path()
     old = target.with_name(target.name + ".old")
+    shutil.rmtree(data_dir() / "update", ignore_errors=True)     # a downloaded installer that has done its job
     try:
         if old.is_dir():
             shutil.rmtree(old, ignore_errors=True)
@@ -347,6 +386,7 @@ def install_app_update(update: dict, log=print, *, exe: Path | None = None, star
     if not update.get("asset_url"):
         log("No download for this platform in the release.")
         return False
+    kind = install_kind()
     exe = Path(exe or sys.executable)
     work = data_dir() / "update"
     shutil.rmtree(work, ignore_errors=True)
@@ -362,7 +402,19 @@ def install_app_update(update: dict, log=print, *, exe: Path | None = None, star
                 log("ERROR: the downloaded file does not match its checksum - update aborted.")
                 return False
 
-        if os.name == "nt":
+        if kind == "setup":
+            # The installer does the rest: it waits until this program has quit, replaces the files and starts
+            # the new version. Nothing is asked - it installs for this user into the folder it is in already.
+            if start_new:
+                subprocess.Popen([str(archive), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1"],
+                                 close_fds=True, **({"creationflags": 0x00000008 | 0x00000200} if IS_WINDOWS else {}))
+            log("Update downloaded - the installer takes over ...")
+            return True
+        if kind == "appimage":
+            new, target = archive, program_path()
+            new.chmod(0o755)
+            launch = [str(target)]
+        elif os.name == "nt":
             with zipfile.ZipFile(archive) as zf:
                 zf.extract("simple-ytdlp.exe", work)
             new, target = work / "simple-ytdlp.exe", exe
@@ -1486,11 +1538,52 @@ def launch_command(frozen: bool | None = None, platform: str | None = None) -> l
             for parent in exe.parents:
                 if parent.suffix == ".app":
                     return ["/usr/bin/open", "-a", str(parent), "--args"]
+        if platform.startswith("linux") and os.environ.get("APPIMAGE") and os.environ.get("APPDIR"):
+            return [os.environ["APPIMAGE"]]     # the file the user has, not its temporary mount
         return [str(exe)]
     if platform == "win32":                     # no console window
         pythonw = exe.with_name("pythonw.exe")
         exe = pythonw if pythonw.exists() else exe
     return [str(exe), str(Path(__file__).resolve().parent.parent / "simple-ytdlp.py")]
+
+
+def integrate_desktop(home: Path | None = None) -> bool:
+    """Linux, AppImage: give the program an entry (with icon) in the desktop's application menu - an AppImage is
+    just a file somewhere. The entry follows the file when it is moved (rewritten at the next start) and hides
+    itself when the file is deleted. True if something was written."""
+    appimage, appdir = os.environ.get("APPIMAGE"), os.environ.get("APPDIR")
+    if not (appimage and appdir):
+        return False
+    home = home or Path.home()
+    share = Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
+    entry = share / "applications" / f"{APP_NAME}.desktop"
+    icon = share / "icons" / "hicolor" / "256x256" / "apps" / f"{APP_NAME}.png"
+    content = (f"[Desktop Entry]\nType=Application\nName={APP_NAME}\n"
+               f"Comment=Downloads videos with yt-dlp\nExec={_desktop_quote(appimage)}\n"
+               f"TryExec={appimage}\nIcon={APP_NAME}\nTerminal=false\nCategories=AudioVideo;Network;\n"
+               f"StartupWMClass={APP_NAME}\n").encode("utf-8")
+    try:
+        if entry.exists() and entry.read_bytes() == content and icon.exists():
+            return False
+        source = Path(appdir) / f"{APP_NAME}.png"
+        if source.exists():
+            icon.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, icon)
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_bytes(content)
+        return True
+    except OSError:
+        return False
+
+
+def installer_offer() -> str:
+    """For the single-file programs: the download address of the installed kind for this system, or ''."""
+    if install_kind() != "portable":
+        return ""
+    base = f"https://github.com/{REPO}/releases/latest/download/"
+    if IS_WINDOWS:
+        return base + SETUP_ASSET
+    return base + APPIMAGE_ASSET if _machine() == "x64" else ""
 
 
 def _desktop_quote(arg: str) -> str:
@@ -1577,12 +1670,31 @@ class InstanceLock:
     Start menu, the Dock, a double click) must bring the first one's window to the front instead of opening another
     copy. The first instance listens on a local port; a second one connects, says so and quits."""
 
-    SHOW, PING = b"simple-ytdlp show\n", b"simple-ytdlp ping\n"
+    SHOW, PING, QUIT = b"simple-ytdlp show\n", b"simple-ytdlp ping\n", b"simple-ytdlp quit\n"
 
     def __init__(self, port: int = INSTANCE_PORT):
         self.port = port
         self.sock: socket.socket | None = None
         self.on_show = lambda: None
+        self.on_quit = lambda: None
+
+    def ask_to_quit(self, wait: float = 20.0) -> bool:
+        """Tell a running simple-ytdlp to quit (an installer does that before it replaces the files) and wait
+        until it is gone. True if none is running any more."""
+        end = time.monotonic() + wait
+        asked = False
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=1.5) as conn:
+                    conn.sendall(self.PING if asked else self.QUIT)
+                    if not conn.recv(16).startswith(b"ok"):
+                        return True             # something else has the port
+                    asked = True
+            except OSError:
+                return True                     # nobody answers
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.3)
 
     def claim(self, show: bool = True, wait: float = 0.0) -> bool:
         """True: we are the first instance. False: another one is running (and was asked to show its window if
@@ -1632,10 +1744,12 @@ class InstanceLock:
                 try:
                     conn.settimeout(2.0)
                     data = conn.recv(64)
-                    if data in (self.SHOW, self.PING):
+                    if data in (self.SHOW, self.PING, self.QUIT):
                         conn.sendall(b"ok\n")
                         if data == self.SHOW:
                             self.on_show()
+                        elif data == self.QUIT:
+                            self.on_quit()
                 except OSError:
                     pass
 

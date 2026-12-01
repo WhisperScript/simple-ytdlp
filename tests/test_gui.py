@@ -1229,6 +1229,44 @@ class Background(GuiCase):
             app._start_stall_watch()
             self.tray.icon = object()
 
+    def test_an_installer_can_make_it_quit_without_a_question(self):
+        running = mk(1, "downloading")
+        app.items.append(running)
+        app._items_changed()
+        saved = app.bridge
+        app.bridge = None
+        try:
+            with mock.patch.object(app, "ask", side_effect=AssertionError("nobody is there to answer")), \
+                    mock.patch.object(app, "hide"), mock.patch.object(win.QTimer, "singleShot") as later:
+                app.on_close(ask=False)
+            later.assert_called_once()
+            self.assertEqual(mod.load_queue()[0]["status"], "paused", "the download continues after the update")
+        finally:
+            app._closing = app._quitting = False              # the shared window lives on for the other tests
+            app.bridge = saved
+            app._start_stall_watch()
+            self.tray.icon = object()
+
+    def test_the_single_file_program_points_to_the_installer_once(self):
+        app.cfg.pop("installer_hint", None)
+        url = "https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-setup.exe"
+        with mock.patch.object(mod, "installer_offer", return_value=url), \
+                mock.patch.object(win.webbrowser, "open") as browser:
+            app._offer_installer()
+            shown = app.notice_shown()
+            self.assertEqual((shown["key"], shown["actions"]), ("installer", ["Download it"]))
+            app.notices["installer"]["actions"][0][1]()
+            browser.assert_called_once_with(url)
+            app.clear_notice("installer")
+            app.cfg.update(mod.load_settings())
+            app._offer_installer()
+            self.assertIsNone(app.notice_shown(), "said once, not at every start")
+        mod.save_settings({"installer_hint": False})
+        app.cfg.pop("installer_hint", None)
+        with mock.patch.object(mod, "installer_offer", return_value=""):
+            app._offer_installer()
+        self.assertIsNone(app.notice_shown(), "an installed program has nothing to offer")
+
     def test_start_with_the_computer_writes_and_removes_the_entry(self):
         if not sys.platform.startswith("linux"):
             self.skipTest("writes the real login entry on this system")

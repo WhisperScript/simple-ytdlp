@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--update", action="store_true", help="Install/update yt-dlp and exit")
     p.add_argument("--make-icons", metavar="DIR", help=argparse.SUPPRESS)      # used by the release build
     p.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)  # ... to check the packaged program
+    p.add_argument("--quit", action="store_true", help=argparse.SUPPRESS)       # the installer: stop a running copy
 
     args, unknown = p.parse_known_args(argv)
 
@@ -57,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         from .gui import self_test
         return self_test()
+    if args.quit:
+        return 0 if core.InstanceLock().ask_to_quit() else 1
     core.migrate_legacy_data()
     if args.update:
         return 0 if core.update_ytdlp() else 1

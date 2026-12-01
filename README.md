@@ -23,14 +23,12 @@
 
 ## Download
 
-Nothing to install - download, unzip, open.
-
-| Your computer | Download |
-|---|---|
-| **Windows** | [simple-ytdlp-windows.zip](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-windows.zip) |
-| **Mac** with an Apple chip (M1, M2, M3, M4 …) | [simple-ytdlp-macos.zip](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-macos.zip) |
-| **Mac** with an Intel chip | [simple-ytdlp-macos-intel.zip](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-macos-intel.zip) |
-| **Linux** | [simple-ytdlp-linux.tar.gz](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-linux.tar.gz) |
+| Your computer | Download | Then |
+|---|---|---|
+| **Windows** | [simple-ytdlp-setup.exe](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-setup.exe) | run it - it installs for you only, no administrator rights needed |
+| **Mac** with an Apple chip (M1, M2, M3, M4 …) | [simple-ytdlp-macos.dmg](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-macos.dmg) | open it and drag **simple-ytdlp** onto **Applications** |
+| **Mac** with an Intel chip | [simple-ytdlp-macos-intel.dmg](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-macos-intel.dmg) | open it and drag **simple-ytdlp** onto **Applications** |
+| **Linux** | [simple-ytdlp-x86_64.AppImage](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-x86_64.AppImage) | make it executable and start it: `chmod +x simple-ytdlp-x86_64.AppImage && ./simple-ytdlp-x86_64.AppImage` |
 
 Not sure which Mac you have? Apple menu → **About This Mac**: "Chip: Apple M…" means Apple chip, "Processor: Intel …" means Intel.
 All versions are on the [Releases page](https://github.com/WhisperScript/simple-ytdlp/releases).
@@ -38,13 +36,27 @@ All versions are on the [Releases page](https://github.com/WhisperScript/simple-
 **Opening it the first time** - the app is free and not signed with a paid developer certificate, so your
 system warns once:
 
-- **Windows:** double-click `simple-ytdlp.exe`. If "Windows protected your PC" appears, click **More info**, then **Run anyway**.
-- **Mac:** unzip, drag `simple-ytdlp` into **Applications** and open it. If macOS says it cannot check the app, open
-  **System Settings → Privacy & Security**, scroll down and click **Open Anyway**
-  (older macOS: right-click the app → **Open**).
-- **Linux:** `tar xzf simple-ytdlp-linux.tar.gz && ./simple-ytdlp`
+- **Windows:** if "Windows protected your PC" appears when you start the setup, click **More info**, then
+  **Run anyway**. Afterwards simple-ytdlp is in the Start menu; remove it like any program under
+  **Settings → Apps**.
+- **Mac:** if macOS says it cannot check the app, open **System Settings → Privacy & Security**, scroll down and
+  click **Open Anyway** (older macOS: right-click the app → **Open**).
+- **Linux:** the AppImage is one file - keep it wherever you like. On its first start it adds itself to your
+  application menu. (Very few systems lack what AppImages need; there
+  `./simple-ytdlp-x86_64.AppImage --appimage-extract-and-run` works.)
 
 On the very first start the app fetches the tools it needs (a few seconds, internet required). After that it just works.
+
+<details>
+<summary><b>I would rather have a single file without installing anything</b></summary>
+
+Still there: [simple-ytdlp-windows.zip](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-windows.zip)
+(unzip, double-click `simple-ytdlp.exe`) and
+[simple-ytdlp-linux.tar.gz](https://github.com/WhisperScript/simple-ytdlp/releases/latest/download/simple-ytdlp-linux.tar.gz)
+(`tar xzf simple-ytdlp-linux.tar.gz && ./simple-ytdlp`). They do the same, but unpack themselves at every start
+and therefore take a few seconds longer to open. If you used one of them so far, you can switch any time: install
+the version from the table and delete the old file - settings, queue and history are kept.
+</details>
 
 ## How it works
 
@@ -354,10 +366,13 @@ On macOS use Cmd instead of Ctrl and Option instead of Alt.
 - **The app itself** shows a banner ("A new version of simple-ytdlp is available") when a newer release exists
   on GitHub. **"Update now"** downloads it (checksum-verified), replaces the running program and restarts it; your
   settings are kept. "Release page" opens the download page instead. The check is silent if you are offline.
-  - Windows/Linux: the program file is replaced in place. It must be in a folder you can write to (Downloads,
-    Desktop, … but not `C:\Program Files`).
-  - macOS: `simple-ytdlp.app` is replaced; move it out of the Downloads folder first (e.g. to Applications),
-    otherwise macOS runs it from a read-only location and the automatic update falls back to the manual download.
+  - Windows (installed): the new setup is downloaded and run without questions; it installs over the old
+    version and starts the program again.
+  - Linux (AppImage) and the single-file programs: the file is replaced in place. It must be in a folder you can
+    write to.
+  - macOS: `simple-ytdlp.app` is replaced; it has to be in Applications (or another folder of yours) - started
+    straight from the disk image or the Downloads folder, macOS runs it from a read-only location and the
+    automatic update falls back to the manual download.
   - If anything goes wrong the old version stays in place and you get the release page link.
 - If macOS still refuses to open the app: `xattr -dr com.apple.quarantine simple-ytdlp.app`
 
@@ -474,12 +489,27 @@ artifacts. Locally, e.g. on Windows:
 
     pip install pyinstaller PySide6-Essentials imageio-ffmpeg certifi pillow
     python simple-ytdlp.py --make-icons build-assets
-    pyinstaller --onefile --windowed --name simple-ytdlp --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
-    dist\simple-ytdlp.exe --self-test
+    pyinstaller --windowed --name simple-ytdlp --distpath dist-dir --workpath build-dir --icon build-assets/icon.ico --collect-all imageio_ffmpeg --exclude-module PIL --exclude-module tkinter simple-ytdlp.py
+    dist-dir\simple-ytdlp\simple-ytdlp.exe --self-test
+    iscc /DAppVersion=3.1 packaging\windows\simple-ytdlp.iss
 
-(The icon files are drawn by the program itself - that is all Pillow is needed for. On macOS leave out `--onefile` and
-use `icon.icns`; on Linux no icon is embedded. `--self-test` opens the packaged window off screen once and reports
-through its exit code whether that worked; the workflow runs it on every system.)
+(The icon files are drawn by the program itself - that is all Pillow is needed for. `--self-test` opens the packaged
+window off screen once and reports through its exit code whether that worked.)
+
+PyInstaller writes the program as a folder; what is published is made from it:
+
+| | Published | Made by |
+|---|---|---|
+| Windows | `simple-ytdlp-setup.exe` - installs for the current user into `%LOCALAPPDATA%\Programs\simple-ytdlp` | [Inno Setup](https://jrsoftware.org/isinfo.php), `packaging/windows/simple-ytdlp.iss` |
+| macOS | `simple-ytdlp-macos*.dmg` (and the same app as `.zip` - that is what the program updates itself with) | `hdiutil` |
+| Linux | `simple-ytdlp-x86_64.AppImage` | `packaging/linux/make_appimage.sh` with [appimagetool](https://github.com/AppImage/appimagetool) |
+
+Windows and Linux additionally get the single-file programs (`pyinstaller --onefile …`, in
+`simple-ytdlp-windows.zip` and `simple-ytdlp-linux.tar.gz`): versions before 3.1 update themselves with these files.
+The program knows which kind it is (`install_kind()` in `simple_ytdlp/core.py`) and fetches the matching file. Before
+the installer replaces files it runs `simple-ytdlp.exe --quit`, which asks a running copy to pause its downloads and
+quit. The workflow tries all of it on the build machine: every packaged program has to start, and the Windows setup
+has to install, update a running program and uninstall again.
 
 ### Publishing a release
 
