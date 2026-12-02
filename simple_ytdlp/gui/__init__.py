@@ -19,6 +19,7 @@ def run(background: bool = False) -> int:
     if not lock.claim(show=not background, wait=wait):
         return 0                               # already running: its window was brought to the front
     core.cleanup_old_versions()                # leftovers of a previous self-update
+    core.integrate_desktop()                   # Linux AppImage: an entry in the application menu
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     qt = QApplication.instance() or QApplication(sys.argv[:1])
@@ -31,6 +32,7 @@ def run(background: bool = False) -> int:
     app = App(background=background)
     app.instance = lock
     lock.on_show = lambda: app.ui(app.show_window)
+    lock.on_quit = lambda: app.ui(lambda: app.on_close(ask=False))        # an installer wants to replace the files
     return qt.exec()
 
 
