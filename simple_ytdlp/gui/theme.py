@@ -64,11 +64,15 @@ QPushButton:focus { border-color: %(accent)s; }
 QPushButton[accent="true"] { background: %(accent)s; color: %(on_accent)s; border-color: %(accent)s; font-weight: 600; }
 QPushButton[accent="true"]:hover { background: %(accent)s; border-color: %(text)s; }
 QPushButton[accent="true"]:disabled { background: %(track)s; border-color: %(track)s; color: %(surface)s; }
-QPushButton[segment="true"] { border-radius: 0; margin-left: -1px; padding: 5px 16px; }
-QPushButton[segment="first"] { border-top-right-radius: 0; border-bottom-right-radius: 0; padding: 5px 16px; }
-QPushButton[segment="last"] { border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px;
-                              padding: 5px 16px; }
 QPushButton:checked { background: %(accent_soft)s; border-color: %(accent)s; color: %(accent)s; font-weight: 600; }
+QPushButton[segment="true"] { border-radius: 0; border-left-width: 0; border-right-width: 0; padding: 5px 17px; }
+QPushButton[segment="first"] { border-top-right-radius: 0; border-bottom-right-radius: 0; border-right-width: 0;
+                               padding: 5px 17px 5px 16px; }
+QPushButton[segment="last"] { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left-width: 0;
+                              padding: 5px 16px 5px 17px; }
+QPushButton[divider="true"] { border-left-width: 1px; padding-left: 16px; }
+QPushButton[segment="true"]:checked, QPushButton[segment="first"]:checked, QPushButton[segment="last"]:checked {
+              border-width: 1px; padding: 5px 16px; }
 QPushButton[quiet="true"] { border-color: transparent; background: transparent; padding: 4px 8px; }
 QPushButton[quiet="true"]:hover { background: %(hover)s; }
 QPushButton::menu-indicator { width: 0; }
@@ -353,6 +357,22 @@ class Binder:
         for undo in self._undo:
             undo()
         self._undo.clear()
+
+
+def segments(buttons: list) -> None:
+    """Make checkable buttons that sit side by side look like one control. Neighbours share one line: the chosen
+    button draws its whole border, the others only what is left over - which changes with the choice."""
+    def refresh() -> None:
+        for i, button in enumerate(buttons):
+            divider = i > 0 and not button.isChecked() and not buttons[i - 1].isChecked()
+            if button.property("divider") != divider:
+                button.setProperty("divider", divider)
+                button.style().unpolish(button)
+                button.style().polish(button)
+    for i, button in enumerate(buttons):
+        button.setProperty("segment", "first" if i == 0 else "last" if i == len(buttons) - 1 else "true")
+        button.toggled.connect(lambda _checked: refresh())
+    refresh()
 
 
 def muted(label):
