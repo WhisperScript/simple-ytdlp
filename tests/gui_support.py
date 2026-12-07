@@ -127,7 +127,7 @@ def close_app(app) -> None:
     for timer in app.findChildren(QTimer):
         timer.stop()
     for widget in QApplication.topLevelWidgets():
-        if widget is not app:
+        if widget is not app and widget.parent() is app:      # its dialogs - not another window under test
             widget.close()
             widget.deleteLater()
     app.close()

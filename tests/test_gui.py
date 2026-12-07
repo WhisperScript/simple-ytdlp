@@ -943,7 +943,7 @@ class SearchSortDragAndIcon(GuiCase):
             qt.sendEvent(port, move)
             QTest.mouseRelease(port, Qt.LeftButton, Qt.NoModifier, there.toPoint())
         self.assertEqual(len(started), 1)
-        self.assertEqual([u.toLocalFile() for u in started[0]], [done.path])
+        self.assertEqual([Path(u.toLocalFile()) for u in started[0]], [Path(done.path)])
 
     def test_the_icon_carries_the_progress_while_downloads_run(self):
         plain = theme.icon_pixmap(64, dpr=1.0).toImage()
