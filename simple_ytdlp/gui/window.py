@@ -361,14 +361,14 @@ class App(QMainWindow):
         bar.setContentsMargins(0, 10, 0, 0)
         bar.setSpacing(0)
         kinds, group = {}, QButtonGroup(self)
-        for text, value, segment in (("Video", "video", "first"), ("Audio", "audio", "last")):
+        for text, value in (("Video", "video"), ("Audio", "audio")):
             button = QPushButton(text)
             button.setCheckable(True)
-            button.setProperty("segment", segment)
             group.addButton(button)
             bar.addWidget(button)
             kinds[value] = button
         self.kind_buttons = kinds
+        theme.segments(list(kinds.values()))
         self.bind.choice(self.kind_var, kinds)
         self.kind_var.trace_add("write", self._on_kind)
         bar.addSpacing(12)

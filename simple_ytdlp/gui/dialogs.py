@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFor
                                QWidget)
 
 from .. import core
-from .theme import Binder, Switch, Var, icon_pixmap, muted
+from .theme import Binder, Switch, Var, icon_pixmap, muted, segments
 
 
 def accent(button: QPushButton) -> QPushButton:
@@ -384,13 +384,13 @@ class SettingsDialog(QDialog):
         look.setSpacing(0)
         buttons = {}
         group = QButtonGroup(self)
-        for i, (text, value) in enumerate((("System", "system"), ("Light", "light"), ("Dark", "dark"))):
+        for text, value in (("System", "system"), ("Light", "light"), ("Dark", "dark")):
             button = QPushButton(text)
             button.setCheckable(True)
-            button.setProperty("segment", "first" if i == 0 else "last" if i == 2 else "true")
             group.addButton(button)
             look.addWidget(button)
             buttons[value] = button
+        segments(list(buttons.values()))
         self.bind.choice(app.theme_mode, buttons)
         app.theme_mode.watch(app.set_theme_mode)
         self._theme_watch = app.set_theme_mode
