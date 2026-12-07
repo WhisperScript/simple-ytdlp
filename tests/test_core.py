@@ -2,6 +2,7 @@
 import http.client
 import json
 import plistlib
+import re
 import shutil
 import socket
 import sys
@@ -974,3 +975,118 @@ class InstalledKinds(unittest.TestCase):
         with mock.patch.dict(app.os.environ, {"APPIMAGE": "", "APPDIR": ""}):
             self.assertFalse(app.integrate_desktop(self.tmp / "other"))
             self.assertFalse((self.tmp / "other").exists())
+
+
+class SubscriptionHelpers(unittest.TestCase):
+    def test_channel_links_point_at_the_list_of_videos(self):
+        for given, wanted in (("https://www.youtube.com/@name", "https://www.youtube.com/@name/videos"),
+                              ("https://youtube.com/channel/UC123/", "https://youtube.com/channel/UC123/videos"),
+                              ("https://www.youtube.com/@name/streams", "https://www.youtube.com/@name/streams"),
+                              ("https://www.youtube.com/playlist?list=PL1", "https://www.youtube.com/playlist?list=PL1"),
+                              ("https://vimeo.com/channels/staffpicks", "https://vimeo.com/channels/staffpicks")):
+            self.assertEqual(app.subscription_url(given), wanted)
+
+    def test_only_unseen_entries_come_back_oldest_first(self):
+        entries = [{"url": f"https://x.test/watch?v={n}"} for n in ("c", "b", "a")]
+        sub = app.new_subscription("https://x.test/list", {"title": "L", "entries": entries[1:]}, "mp3")
+        self.assertEqual((sub["title"], sub["mode"], len(sub["seen"])), ("L", "mp3", 2))
+        fresh = app.unseen_entries(sub, entries)
+        self.assertEqual([e["url"][-1] for e in fresh], ["c"])
+        self.assertEqual(app.unseen_entries(sub, entries), [])
+        more = [{"url": f"https://x.test/watch?v=n{i}"} for i in range(5)]
+        self.assertEqual([e["url"][-2:] for e in app.unseen_entries(sub, more + entries)], ["n4", "n3", "n2", "n1", "n0"])
+        self.assertLessEqual(len(sub["seen"]), app.SEEN_MAX)
+
+    def test_the_formats_of_a_video_are_summed_up(self):
+        heights, sizes = app.format_summary([
+            {"height": 1080, "vcodec": "avc1", "acodec": "none", "tbr": 4000, "filesize": 100},
+            {"height": 1080, "vcodec": "vp9", "acodec": "none", "tbr": 2500, "filesize": 60},
+            {"height": 720, "vcodec": "avc1", "acodec": "none", "tbr": 2000},
+            {"height": 360, "vcodec": "avc1", "acodec": "mp4a", "tbr": 500, "filesize_approx": 12},
+            {"height": 90, "vcodec": "none", "format_note": "storyboard"},
+            {"vcodec": "none", "acodec": "opus", "abr": 160, "filesize": 5},
+            {"vcodec": "none", "acodec": "mp4a", "abr": 128, "filesize": 4}], duration=10)
+        self.assertEqual(heights, [1080, 720, 360])
+        self.assertEqual(sizes, {"1080": 105, "720": 2000 * 125 * 10 + 5, "360": 12, "audio": 5})
+        self.assertEqual(app.format_summary([], None), ([], {}))
+        self.assertEqual([app.chosen_height(heights, m) for m in ("video", "video1440", "video720", "video240", "mp3")],
+                         [1080, 1080, 720, 1080, None])
+        self.assertEqual(app.chosen_height([], "video"), None)
+        self.assertTrue(app.valid_mode("video360") and app.valid_mode("mp3") and not app.valid_mode("video"[:3]))
+        self.assertEqual((app.mode_label("video360"), app.mode_label("bogus")), ("Video · Up to 360p", ""))
+
+
+class German(unittest.TestCase):
+    """The German texts: every text the windows are built from has a translation, templates keep their parts."""
+    CALLS = (r'(?:QLabel|QPushButton|QCheckBox|QRadioButton|heading|accent\(QPushButton)\(\s*"([^"{}]+)"',
+             r'\.toast\(\s*"([^"{}]+)"', r'set_notice\(\s*"[\w-]+",\s*"([^"{}]+)"', r'add\(\s*m,\s*"([^"{}]+)"',
+             r'\badd\(\s*"([^"{}]+)"', r'self\.(?:row|switch|line)\(\s*"([^"{}]+)"',
+             r'set(?:PlaceholderText|ToolTip|AccessibleName|WindowTitle)\(\s*"([^"{}]+)"',
+             r'\(\s*\("([A-Z][^"{}]+)",\s*self\.\w+\)', r'actions=\[\("([^"{}]+)"', r'addTab\(\s*"([^"{}]+)"',
+             r'setHeaderLabels\(\[([^\]]+)\]\)')
+    SAME = {"✕", "OK", "Proxy", "Codec", "ID", "Format", "Video", "Audio", "Link", "Status", "System", "Downloads",
+            "http://host:8080", "%(title)s", "simple-ytdlp"}
+
+    def setUp(self):
+        import importlib
+        self.i18n = importlib.import_module("simple_ytdlp.i18n")
+        self.de = importlib.import_module("simple_ytdlp.lang_de")
+        self.addCleanup(self.i18n.set_language, "en")
+
+    def source_texts(self):
+        found = set()
+        for path in (gs.ROOT / "simple_ytdlp" / "gui").glob("*.py"):
+            code = path.read_text(encoding="utf-8")
+            for pattern in self.CALLS:
+                for hit in re.findall(pattern, code):
+                    found.update(re.findall(r'"([^"]+)"', hit) if hit.lstrip().startswith('"') else [hit])
+        return found
+
+    def test_every_text_of_the_windows_has_a_german_version(self):
+        texts = self.source_texts()
+        self.assertGreater(len(texts), 150, "the scan found suspiciously little")
+        texts = {t for t in texts if not t.endswith(" ")}          # (the first half of a text written in two parts)
+        missing = sorted(t for t in texts if t not in self.de.TEXTS and t not in self.SAME)
+        self.assertEqual(missing, [])
+
+    def test_the_friendly_errors_and_fixed_words_are_translated(self):
+        for _pattern, message in app.FRIENDLY_ERRORS:
+            self.assertIn(message, self.de.TEXTS)
+        for label in app.UI_QUALITY.values():
+            self.assertTrue(label in self.de.TEXTS or label in ("MP3", "M4A (AAC)", "Opus"), label)
+        for label in app.PRIMARY_ACTION.values():
+            self.assertIn(label, self.de.TEXTS)
+
+    def test_templates_keep_their_parts_and_patterns_are_valid(self):
+        for english, german in self.de.TEXTS.items():
+            self.assertEqual(sorted(re.findall(r"\{(\w+)\}", english)), sorted(re.findall(r"\{(\w+)\}", german)), english)
+            self.assertEqual(english.count("\n"), german.count("\n"), english)
+        for pattern, template in self.de.PATTERNS:
+            groups = re.compile(pattern).groups
+            self.assertTrue(all(int(n) <= groups for n in re.findall(r"\\(\d)", template)), pattern)
+
+    def test_texts_come_out_in_the_chosen_language(self):
+        tr = self.i18n.tr
+        self.assertEqual(self.i18n.set_language("de"), "de")
+        self.assertEqual(tr("Pause all"), "Alle pausieren")
+        self.assertEqual(tr("Paused at {percent}%", percent=40), "Pausiert bei 40 %")
+        self.assertEqual(tr("Added 3 links (1 already there)"), "3 Links hinzugefügt (1 schon vorhanden)")
+        self.assertEqual(tr("Some video title"), "Some video title", "what is not in the table stays")
+        self.assertEqual(tr("{n} unknown things", n=2), "2 unknown things")
+        item = app.Item("https://x.test/v")
+        item.status, item.pct = "paused", 40
+        self.assertEqual(app.status_text(item), "Pausiert bei 40 %")
+        item.status, item.error = "failed", "ERROR: This video is private"
+        self.assertTrue(app.status_text(item).startswith("✗ Privates Video"))
+        self.assertEqual(app.mode_label("video1080"), "Video · Bis 1080p")
+        self.assertEqual(app.summary_options({"downloading": 1, "failed": 2})[0], "1 laden  ·  2 fehlgeschlagen")
+        self.assertEqual(self.i18n.set_language("en"), "en")
+        self.assertEqual(tr("Pause all"), "Pause all")
+        self.assertEqual(app.status_text(item)[:15], "✗ Private video")
+
+    def test_the_computers_language_is_used_unless_one_is_chosen(self):
+        with mock.patch.dict("os.environ", {"LC_ALL": "", "LC_MESSAGES": "", "LANG": "de_DE.UTF-8"}):
+            self.assertEqual(self.i18n.set_language("system"), "de")
+        with mock.patch.dict("os.environ", {"LC_ALL": "", "LC_MESSAGES": "", "LANG": "fr_FR.UTF-8"}):
+            self.assertEqual(self.i18n.set_language("system"), "en")
+            self.assertEqual(self.i18n.set_language("de"), "de")

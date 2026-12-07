@@ -25,8 +25,10 @@ from .. import core
 from ..core import (ALSO_AUDIO_NONE, APP_NAME, AUDIO_MODES, DEFAULT_OUT, IS_MAC, MODES,
                     NO_BROWSER, STATUS_ORDER, Item, Jobs, fmt_size, shorten)
 from . import theme
-from .dialogs import AboutDialog, ItemDialog, PlaylistDialog, PowerDialog, SettingsDialog, accent, heading
+from .dialogs import (AboutDialog, ItemDialog, PlaylistDialog, PowerDialog, SettingsDialog, SubscriptionsDialog,
+                      accent, heading)
 from .queue import QueueView, fetch_thumb_image
+from ..i18n import set_language, tr
 from .theme import COLORS, Binder, Var, muted
 
 
@@ -95,9 +97,9 @@ class Tray:
             return False
         icon = QSystemTrayIcon(theme.tray_icon(IS_MAC), self.app)
         menu = QMenu()
-        menu.addAction(f"Open {APP_NAME}", self.app.show_window)
+        menu.addAction(tr(f"Open {APP_NAME}"), self.app.show_window)
         menu.addSeparator()
-        menu.addAction("Quit", self.app.quit_from_tray)
+        menu.addAction(tr("Quit"), self.app.quit_from_tray)
         icon.setContextMenu(menu)
         icon.setToolTip(APP_NAME)
         icon.activated.connect(self._activated)
@@ -115,7 +117,7 @@ class Tray:
 
     def notify(self, text: str) -> None:
         if self.icon is not None and QSystemTrayIcon.supportsMessages():
-            self.icon.showMessage(APP_NAME, text, theme.app_icon(), 6000)
+            self.icon.showMessage(APP_NAME, tr(text), theme.app_icon(), 6000)
 
     def stop(self) -> None:
         icon, self.icon = self.icon, None
@@ -155,6 +157,10 @@ class App(QMainWindow):
         self._quitting = False
         self.last_clip = ""
         self._setup_panel_shown = False
+        self.icon_percent: "int | None" = None  # the progress the icon shows right now
+        self.subscriptions = core.load_subscriptions()
+        self.subs_win = None
+        self._subs_checking = False
         self.start_at = None                   # when the queue starts by itself (Queue > Start at ...)
         self._power_win = None
         self.setup_error = ""
@@ -187,10 +193,12 @@ class App(QMainWindow):
             w, h = min(w, room.width() - 40), min(h, room.height() - 60)
         self.resize(max(w, 760), max(h, 520))
 
+        set_language(self.cfg.get("language") or "system")
         self._timers()
         self._init_vars(self.cfg)
         self._build()
         self._build_menu()
+        theme.localize(self)
         self.select_tab(0)
         self.sync_mode_options()
         self.refresh_history()
@@ -214,6 +222,8 @@ class App(QMainWindow):
         self._startup_tools()
         threading.Thread(target=self._check_app_update, daemon=True).start()
         self._offer_installer()
+        self.subs_timer.start()
+        QTimer.singleShot(4000, self.check_subscriptions)
 
     # ------------------------------------------------------------ threads and timers
 
@@ -245,27 +255,30 @@ class App(QMainWindow):
         self.clip_timer.setInterval(1000)
         self.clip_timer.timeout.connect(self._watch_clipboard)
         self.schedule_timer = single(15000, self._schedule_tick)
+        self.subs_timer = QTimer(self)             # looks every few minutes whether a check is due
+        self.subs_timer.setInterval(5 * 60 * 1000)
+        self.subs_timer.timeout.connect(self.check_subscriptions)
 
     # ------------------------------------------------------------ small dialogs (one place, so tests can answer)
 
     def ask(self, title: str, text: str, parent=None) -> bool:
-        return QMessageBox.question(parent or self, title, text) == QMessageBox.Yes
+        return QMessageBox.question(parent or self, tr(title), tr(text)) == QMessageBox.Yes
 
     def info(self, title: str, text: str, parent=None) -> None:
-        QMessageBox.information(parent or self, title, text)
+        QMessageBox.information(parent or self, tr(title), tr(text))
 
     def warn(self, title: str, text: str, parent=None) -> None:
-        QMessageBox.warning(parent or self, title, text)
+        QMessageBox.warning(parent or self, tr(title), tr(text))
 
     def ask_text(self, title: str, label: str) -> str:
-        text, ok = QInputDialog.getText(self, title, label)
+        text, ok = QInputDialog.getText(self, tr(title), tr(label))
         return text if ok else ""
 
     def pick_file(self, title: str, filters: str) -> str:
-        return QFileDialog.getOpenFileName(self, title, "", filters)[0]
+        return QFileDialog.getOpenFileName(self, tr(title), "", filters)[0]
 
     def pick_folder(self, start: str) -> str:
-        return QFileDialog.getExistingDirectory(self, "Download folder", start)
+        return QFileDialog.getExistingDirectory(self, tr("Download folder"), start)
 
     # ------------------------------------------------------------ theme
 
@@ -301,13 +314,14 @@ class App(QMainWindow):
         self.quality_var = Var(core.quality_label(mode))
         self.also_var = Var(cfg.get("also_audio") or ALSO_AUDIO_NONE)
         self.out_var = Var(cfg.get("out") or str(DEFAULT_OUT))
-        self.hist_filter, self.log_filter = Var(""), Var("")
+        self.hist_filter, self.log_filter, self.queue_filter = Var(""), Var(""), Var("")
         self.subs_var = Var(bool(cfg.get("subs", False)))
         self.thumb_var = Var(bool(cfg.get("thumb", False)))
         self.arch_var = Var(bool(cfg.get("archive", True)))
         self.uploader_var = Var(bool(cfg.get("uploader", False)))
         self.single_var = Var(bool(cfg.get("single", True)))
         self.sponsor_var = Var(bool(cfg.get("sponsorblock", False)))
+        self.language_var = Var(cfg.get("language") if cfg.get("language") in ("en", "de") else "system")
         self.auto_var = Var(bool(cfg.get("autostart", True)))
         self.bridge_var = Var(bool(cfg.get("bridge", True)))               # accept links from the browser extension
         self.close_var = Var(cfg.get("close_action") if cfg.get("close_action") in ("background", "quit")
@@ -375,7 +389,7 @@ class App(QMainWindow):
         self.quality_combo = QComboBox()
         self.quality_combo.setAccessibleName("Quality")
         self.quality_combo.setMinimumWidth(140)
-        self.quality_combo.currentTextChanged.connect(self._quality_picked)
+        self.quality_combo.currentIndexChanged.connect(self._quality_picked)
         bar.addWidget(self.quality_combo)
         bar.addSpacing(18)
         self.also_lbl = QLabel("Also save audio")
@@ -403,6 +417,15 @@ class App(QMainWindow):
             self.tabbar.addTab(name)
         self.tabbar.currentChanged.connect(self._show_page)
         tabs.addWidget(self.tabbar)
+        tabs.addSpacing(10)
+        self.queue_search = self.bind.text(self.queue_filter, QLineEdit())
+        self.queue_search.setObjectName("compact")
+        self.queue_search.setPlaceholderText("Search the queue")
+        self.queue_search.setAccessibleName("Search the queue")
+        self.queue_search.setClearButtonEnabled(True)
+        self.queue_search.setFixedWidth(190)
+        self.queue_filter.trace_add("write", self._items_changed)
+        tabs.addWidget(self.queue_search)
         self.summary = muted(FitLabel())
         tabs.addWidget(self.summary, 1)
         main.addLayout(tabs)
@@ -574,13 +597,14 @@ class App(QMainWindow):
 
     def _show_page(self, i: int) -> None:
         self.stack.setCurrentIndex(i)
+        self.queue_search.setVisible(i == 0 and (len(self.items) > 1 or bool(self.queue_filter.get())))
         if i == 2:
             bar = self.log_box.verticalScrollBar()
             bar.setValue(bar.maximum())
 
     def toast(self, text: str, ms: int = 3500) -> None:
         """A short message at the bottom of the list that goes away by itself (instead of a dialog)."""
-        self.toast_lbl.setText(text)
+        self.toast_lbl.setText(tr(text))
         self.toast_lbl.adjustSize()
         self._place_toast()
         self.toast_lbl.show()
@@ -604,7 +628,8 @@ class App(QMainWindow):
 
     def set_notice(self, key: str, text: str, *, actions=(), busy: bool = False, dismiss: bool = True) -> None:
         """A bar above the list for things that need attention (setup, update). One shows at a time."""
-        self.notices[key] = {"text": text, "actions": list(actions), "busy": busy, "dismiss": dismiss}
+        self.notices[key] = {"text": tr(text), "actions": [(tr(label), fn) for label, fn in actions], "busy": busy,
+                             "dismiss": dismiss}
         self._render_notice()
 
     def clear_notice(self, key: str) -> None:
@@ -673,15 +698,15 @@ class App(QMainWindow):
         self.empty_bar.setVisible(setting_up)
         self.empty_retry.setVisible(bool(self.setup_error) and not setting_up)
         if setting_up:
-            self.empty_title.setText("Setting up …")
-            self.empty_hint.setText("Downloading yt-dlp - this happens once, on the first start.")
+            self.empty_title.setText(tr("Setting up …"))
+            self.empty_hint.setText(tr("Downloading yt-dlp - this happens once, on the first start."))
         elif self.setup_error:
-            self.empty_title.setText("Setup did not finish")
-            self.empty_hint.setText(self.setup_error)
+            self.empty_title.setText(tr("Setup did not finish"))
+            self.empty_hint.setText(tr(self.setup_error))
         else:
-            self.empty_title.setText("Paste a link to get started")
-            self.empty_hint.setText(f"Press {'⌘' if IS_MAC else 'Ctrl+'}V anywhere in this window, or drop a link on "
-                                    "it.\nPlaylists let you choose the videos first.")
+            self.empty_title.setText(tr("Paste a link to get started"))
+            self.empty_hint.setText(tr("Press {key}V anywhere in this window, or drop a link on it.\n"
+                                       "Playlists let you choose the videos first.", key="⌘" if IS_MAC else "Ctrl+"))
         self.queue_pages.setCurrentWidget(self.empty)
 
     def open_settings(self) -> None:
@@ -700,9 +725,10 @@ class App(QMainWindow):
             self.quality_var.set(core.quality_label("mp3" if self.kind_var.get() == "audio" else "video"))
         self.sync_mode_options()
 
-    def _quality_picked(self, text: str) -> None:
-        if text and not self.quality_combo.signalsBlocked():
-            self.quality_var.set(text)
+    def _quality_picked(self, _index: int) -> None:
+        label = self.quality_combo.currentData()
+        if label and not self.quality_combo.signalsBlocked():
+            self.quality_var.set(label)
             self.sync_mode_options()
 
     def mode_key(self) -> str:
@@ -720,9 +746,10 @@ class App(QMainWindow):
         labels = [core.quality_label(k) for k in keys]
         combo = self.quality_combo
         combo.blockSignals(True)
-        if [combo.itemText(i) for i in range(combo.count())] != labels:
+        if [combo.itemData(i) for i in range(combo.count())] != labels:
             combo.clear()
-            combo.addItems(labels)
+            for label in labels:
+                combo.addItem(tr(label), label)
         combo.setCurrentIndex(labels.index(self.quality_var.get()))
         combo.blockSignals(False)
         audio_only = self.mode_key() in AUDIO_MODES
@@ -737,8 +764,8 @@ class App(QMainWindow):
     # ------------------------------------------------------------ the download folder
 
     def _update_folder_label(self) -> None:
-        self.folder_btn.setText("Save to  " + core.tilde_path(Path(self.out_var.get() or DEFAULT_OUT), 34) + "   ▾")
-        self.folder_btn.setToolTip(f"Downloads are saved in\n{self.out_var.get()}")
+        self.folder_btn.setText(tr("Save to") + "  " + core.tilde_path(Path(self.out_var.get() or DEFAULT_OUT), 34) + "   ▾")
+        self.folder_btn.setToolTip(tr("Downloads are saved in") + f"\n{self.out_var.get()}")
 
     def set_out_dir(self, path: str) -> None:
         self.out_var.set(path)
@@ -754,8 +781,8 @@ class App(QMainWindow):
     def _fill_folder_menu(self) -> None:
         menu = self.folder_menu
         menu.clear()
-        menu.addAction("Change folder …", self.pick_dir)
-        menu.addAction("Open folder", self.open_out_folder)
+        menu.addAction(tr("Change folder …"), self.pick_dir)
+        menu.addAction(tr("Open folder"), self.open_out_folder)
         recent = [p for p in core.load_settings().get("recent_out", []) if p != self.out_var.get()][:5]
         if recent:
             menu.addSeparator()
@@ -799,7 +826,8 @@ class App(QMainWindow):
     def save_options(self) -> None:
         core.save_settings({**self.collect_options(), "autostart": self.auto_var.get(),
                             "bridge": self.bridge_var.get(), "close_action": self.close_var.get(),
-                            "parallel": self.parallel(), "theme": self.theme_mode.get()})
+                            "parallel": self.parallel(), "theme": self.theme_mode.get(),
+                            "language": self.language_var.get()})
 
     def save_profile(self) -> None:
         name = self.profile_var.get().strip()
@@ -965,6 +993,103 @@ class App(QMainWindow):
         self.trusted.clear()
         core.save_settings({"trusted_origins": []})
         self.toast("Browsers forgotten - the extension asks again")
+
+    # ------------------------------------------------------------ subscriptions
+
+    def open_subscriptions(self) -> None:
+        if self.subs_win is not None and self.subs_win.isVisible():
+            self.subs_win.raise_()
+            self.subs_win.activateWindow()
+            return
+        self.subs_win = SubscriptionsDialog(self)
+        self.subs_win.show()
+
+    def _refresh_subs_win(self) -> None:
+        try:
+            if self.subs_win is not None and self.subs_win.isVisible():
+                self.subs_win.refresh()
+        except RuntimeError:
+            self.subs_win = None
+
+    def subscribe(self, url: str, done=None) -> None:
+        """Watch a channel or playlist: what it has today counts as seen, later videos are downloaded.
+        done(ok) is called on the window's thread when the link has been looked at."""
+        url = core.subscription_url(url)
+        mode, cookies = self.mode_key(), self.cookies()
+        finish = done or (lambda ok: None)
+        if any(core.url_key(s["url"]) == core.url_key(url) for s in self.subscriptions):
+            self.toast("You are subscribed to that already")
+            finish(False)
+            return
+
+        def work() -> None:
+            self.tools_ready.wait(timeout=180)
+            info = core.fetch_info(url, cookies_browser=cookies, newest=core.SUBSCRIPTION_NEWEST)
+
+            def apply() -> None:
+                if not info or not info.get("is_playlist"):
+                    self.toast("That link is not a channel or playlist" if info else
+                               "Could not read that link - see the Log")
+                    finish(False)
+                    return
+                self.subscriptions.append(core.new_subscription(url, info, mode))
+                core.save_subscriptions(self.subscriptions)
+                self.log(f"Subscribed to '{info.get('title') or url}' ({core.mode_label(mode)}).")
+                self.toast(f"Subscribed to {shorten(info.get('title') or url, 40)} - new videos download by themselves")
+                finish(True)
+            self.ui(apply)
+        threading.Thread(target=work, daemon=True, name="subscribe").start()
+
+    def unsubscribe(self, urls) -> None:
+        self.subscriptions = [s for s in self.subscriptions if s["url"] not in urls]
+        core.save_subscriptions(self.subscriptions)
+
+    def check_subscriptions(self, manual: bool = False) -> None:
+        """Look for new videos where a look is due (manual: everywhere, now) and queue them."""
+        now = time.time()
+        due = [s for s in self.subscriptions
+               if manual or now - float(s.get("checked") or 0) >= core.SUBSCRIPTION_INTERVAL]
+        if not due or self._subs_checking or self._closing:
+            if manual and not self.subscriptions:
+                self.toast("No subscriptions yet")
+            return
+        self._subs_checking = True
+        cookies = self.cookies()
+
+        def work() -> None:
+            self.tools_ready.wait(timeout=180)
+            found = []
+            for sub in due:
+                if self._closing:
+                    break
+                info = core.fetch_info(sub["url"], cookies_browser=cookies, newest=core.SUBSCRIPTION_NEWEST)
+                found.append((sub, info))
+            self.ui(lambda: self._subscriptions_checked(found, manual))
+        threading.Thread(target=work, daemon=True, name="subscriptions").start()
+
+    def _subscriptions_checked(self, found: list, manual: bool) -> None:
+        self._subs_checking = False
+        total = 0
+        for sub, info in found:
+            if sub not in self.subscriptions:              # removed while the check ran
+                continue
+            if not info or not info.get("is_playlist"):
+                self.log(f"Subscription '{sub.get('title') or sub['url']}': could not be checked.")
+                sub["checked"] = time.time()               # try again at the next round, not every five minutes
+                continue
+            fresh = core.unseen_entries(sub, info.get("entries") or [])
+            if fresh:
+                result = self.add_urls([e["url"] for e in fresh], mode=sub.get("mode", ""))
+                total += result["added"]
+                self.log(f"Subscription '{sub.get('title')}': {len(fresh)} new video(s), {result['added']} added.")
+        core.save_subscriptions(self.subscriptions)
+        self._refresh_subs_win()
+        if total:
+            if self.tray is not None and self.out_of_sight():
+                self.tray.notify(f"{total} new video{'s' if total != 1 else ''} from your subscriptions")
+            self.start_all()                               # that is the point of subscribing
+        elif manual:
+            self.toast("No new videos")
 
     # ------------------------------------------------------------ start at a set time
 
@@ -1242,11 +1367,12 @@ class App(QMainWindow):
             item.uploader = info["uploader"]
             item.duration = info["duration"]
             item.live = info.get("live", False)
+            item.heights, item.sizes = info.get("heights") or [], info.get("sizes") or {}
             item.thumb_url = info["thumbnail"]
             item.thumb = QPixmap.fromImage(thumb) if thumb is not None else None
             item.thumb_state = "done" if thumb is not None else "failed"
         else:
-            item.uploader = "No preview available - will still try to download"
+            item.uploader = tr("No preview available - will still try to download")
         item.status = "queued"
         self.view.touch(item)
         self.update_state()
@@ -1285,12 +1411,38 @@ class App(QMainWindow):
 
     # -- selection and keyboard
 
+    def shown_items(self) -> list[Item]:
+        """The items the list shows: all of them, or those that match the search."""
+        needle = self.queue_filter.get().strip().lower()
+        if not needle:
+            return list(self.items)
+        return [it for it in self.items if needle in f"{it.title}\n{it.uploader}\n{it.url}".lower()]
+
+    SORT_KEYS = {"Title": lambda it: it.title.lower(), "Channel": lambda it: (it.uploader.lower(), it.title.lower()),
+                 "Length": lambda it: it.duration or 0, "Size": lambda it: core.estimated_size(it),
+                 "Status": lambda it: STATUS_ORDER.index(it.status)}
+
+    def sort_queue(self, by: str) -> None:
+        """Put the list in order once (downloads start from the top). Sorting again the same way turns it round."""
+        key = self.SORT_KEYS[by]
+        ordered = sorted(self.items, key=key)
+        if [it.id for it in ordered] == [it.id for it in self.items]:
+            ordered.reverse()
+        self.items[:] = ordered
+        self._items_changed()
+
+    def drag_files(self, item: Item) -> list[str]:
+        """The files a drag that starts on this card takes along: its finished file - and those of the other
+        selected cards, if it is one of them."""
+        group = self.selected_items() if item.id in self.selected else [item]
+        return [it.path for it in group if it.status == "done" and self._file_exists(it)]
+
     def selected_items(self) -> list[Item]:
         return [it for it in self.items if it.id in self.selected]
 
     def row_click(self, item: Item, shift: bool = False, toggle: bool = False) -> None:
         """A click on a card; with Shift it extends the selection, with Ctrl (Command on a Mac) it toggles."""
-        if shift and self.anchor is not None and any(it.id == self.anchor for it in self.items):
+        if shift and self.anchor is not None and any(it.id == self.anchor for it in self.view.rows):
             self._select_range(self.anchor, item.id)
         elif toggle:
             self.selected ^= {item.id}
@@ -1302,27 +1454,27 @@ class App(QMainWindow):
         self.view.refresh_rows()
 
     def _select_range(self, a: int, b: int) -> None:
-        ids = [it.id for it in self.items]
+        ids = [it.id for it in self.view.rows]
         i, j = sorted((ids.index(a), ids.index(b)))
         self.selected = set(ids[i:j + 1])
 
     def _cursor_index(self) -> int:
-        for i, it in enumerate(self.items):
+        for i, it in enumerate(self.view.rows):
             if it.id == self.cursor:
                 return i
         return -1
 
     def key_move(self, delta: int, extend: bool = False) -> None:
         """Up/Down (with Shift: extend the selection); Home/End jump to the ends."""
-        if not self.items:
+        if not self.view.rows:
             return
         cur = self._cursor_index()
         if abs(delta) > 1:
-            i = 0 if delta < 0 else len(self.items) - 1
+            i = 0 if delta < 0 else len(self.view.rows) - 1
         else:
-            i = 0 if cur < 0 else min(max(cur + delta, 0), len(self.items) - 1)
-        item = self.items[i]
-        if extend and self.anchor is not None and any(it.id == self.anchor for it in self.items):
+            i = 0 if cur < 0 else min(max(cur + delta, 0), len(self.view.rows) - 1)
+        item = self.view.rows[i]
+        if extend and self.anchor is not None and any(it.id == self.anchor for it in self.view.rows):
             self._select_range(self.anchor, item.id)
         else:
             self.selected = {item.id}
@@ -1332,7 +1484,7 @@ class App(QMainWindow):
         self.view.refresh_rows()
 
     def select_all(self) -> None:
-        self.selected = {it.id for it in self.items}
+        self.selected = {it.id for it in self.view.rows}
         self.view.refresh_rows()
 
     def clear_selection(self) -> None:
@@ -1556,7 +1708,9 @@ class App(QMainWindow):
             self.view.refresh_rows()
         targets = self.selected_items() or [item]
         menu = QMenu(self)
-        add = menu.addAction
+
+        def add(text: str, fn) -> None:
+            menu.addAction(tr(text), fn)
         if len(targets) == 1:
             st = item.status
             if st in ("queued", "failed", "cancelled"):
@@ -1606,6 +1760,51 @@ class App(QMainWindow):
         menu.addSeparator()
         add("Remove" if len(targets) == 1 else f"Remove {len(targets)} items", lambda: self.remove_items(targets))
         return menu
+
+    def build_quality_menu(self, item: Item) -> QMenu:
+        """The menu of a card's quality button: the resolutions this video really has, and audio only."""
+        menu = QMenu(self)
+        choices = core.quality_choices(item)
+        current = item.wanted_mode if not item.overrides.get("format") else ""
+        if current and current not in [c[0] for c in choices if c]:        # e.g. 'up to 1440p' for a 1080p video:
+            height = core.chosen_height(item.heights, current)             # tick what that comes down to
+            current = next((c[0] for c in choices if c and core.chosen_height(item.heights, c[0]) == height), "")
+        for entry in choices:
+            if entry is None:
+                menu.addSeparator()
+                continue
+            mode, text = entry
+            action = menu.addAction(text, lambda mode=mode: self.set_item_mode(item, mode))
+            action.setCheckable(True)
+            action.setChecked(mode == current)
+        return menu
+
+    def quality_menu(self, item: Item, pos) -> None:
+        self.build_quality_menu(item).exec(pos)
+
+    def set_item_mode(self, item: Item, mode: str) -> bool:
+        """Download this item in another quality (or as audio). False if that is already in the list."""
+        if not core.can_change_quality(item) or not core.valid_mode(mode):
+            return False
+        if any(it is not item and it.key == f"{item.vkey}|{mode}" for it in self.items):
+            self.toast("This video is already in the list in that quality")
+            return False
+        if mode == item.wanted_mode and not item.overrides.get("format"):
+            return True
+        freed = core.discard_partial(item.dests)           # what was downloaded so far is another format
+        item.dests, item.interrupted, item.resumed, item.pct = [], False, False, 0.0
+        item.overrides.pop("format", None)
+        item.overrides.pop("mode", None)
+        if mode != item.added_mode:
+            item.overrides["mode"] = mode
+        name = self._name_for_other_format(item.vkey, mode)
+        if name:
+            item.overrides["name"] = name
+        if freed:
+            self.toast(f"Quality changed - deleted {fmt_size(freed)} of the old partial download")
+        self.view.touch(item)
+        self.update_state()
+        return True
 
     def card_menu(self, item: Item, pos) -> None:
         self.build_card_menu(item).exec(pos)
@@ -1864,13 +2063,15 @@ class App(QMainWindow):
             if it.status == "downloading":
                 speed += core.parse_speed(it.speed)
         self.summary.set_options(core.summary_options(counts, speed))
-        self.tabbar.setTabText(0, f"Queue ({len(self.items)})" if self.items else "Queue")
+        self.tabbar.setTabText(0, tr("Queue") + (f" ({len(self.items)})" if self.items else ""))
 
         startable = counts["queued"] + counts["paused"]
         self.start_btn.setEnabled(bool(startable) and not self.tools_busy)
-        self.start_btn.setText(("Resume all" if counts["paused"] else "Download all")
+        self.start_btn.setText(tr("Resume all" if counts["paused"] else "Download all")
                                + (f" ({startable})" if startable else ""))
         self.clear_btn.setVisible(any(it.finished for it in self.items))
+        self.queue_search.setVisible(self.stack.currentIndex() == 0 and (len(self.items) > 1
+                                                                         or bool(self.queue_filter.get())))
         self.stop_btn.setVisible(bool(counts["downloading"] or self.running))
         self._update_empty()
         self._update_title()
@@ -1880,8 +2081,10 @@ class App(QMainWindow):
     def _update_title(self) -> None:
         """While downloading, the window title shows the overall progress (visible in the task bar / Dock)."""
         batch = [it for it in self.items if it.id in self.batch_ids and it.status != "cancelled"]
+        percent = None
         if self.running and batch:
             done = sum(100.0 if it.status in ("done", "skipped", "failed") else it.pct for it in batch)
+            percent = int(done / len(batch))
             title = f"{done / len(batch):.0f}%  ·  {self.base_title}"
         else:
             title = self.base_title
@@ -1889,6 +2092,18 @@ class App(QMainWindow):
             self.setWindowTitle(title)
             if self.tray is not None:
                 self.tray.set_title(title)
+        if percent != self.icon_percent:
+            self._show_icon_progress(percent)
+
+    def _show_icon_progress(self, percent: "int | None") -> None:
+        """The icon in the Dock / task bar (and in the tray) carries a progress bar while downloads run."""
+        self.icon_percent = percent
+        icon = theme.app_icon(percent)
+        self.setWindowIcon(icon)
+        QApplication.instance().setWindowIcon(icon)        # the Dock icon on a Mac
+        if self.tray is not None and not IS_MAC and getattr(self.tray, "icon", None) is not None \
+                and hasattr(self.tray.icon, "setIcon"):
+            self.tray.icon.setIcon(icon)                   # (a Mac's menu-bar icon stays a plain glyph)
 
     # ------------------------------------------------------------ queue on disk, clipboard watcher
 
@@ -1910,6 +2125,7 @@ class App(QMainWindow):
             keep.append({"url": it.url, "title": it.title, "uploader": it.uploader, "duration": it.duration,
                          "thumb_url": it.thumb_url, "overrides": it.overrides, "status": status,
                          "pct": it.pct, "size": it.size, "dests": it.dests, "added_mode": it.added_mode,
+                         "heights": it.heights, "sizes": it.sizes,
                          "interrupted": it.status == "downloading" or it.interrupted})
         core.save_queue(keep)
 
@@ -1928,6 +2144,8 @@ class App(QMainWindow):
             item.dests = [str(x) for x in d.get("dests") or []]
             item.interrupted = bool(d.get("interrupted"))
             item.added_mode = d.get("added_mode") or self.mode_key()
+            item.heights = [int(h) for h in d.get("heights") or [] if isinstance(h, (int, float))]
+            item.sizes = d.get("sizes") if isinstance(d.get("sizes"), dict) else {}
             if item.title == item.url and item.status == "queued":       # never got its preview
                 item.status = "fetching"
                 self.jobs.submit(0, self._info_job, item, no_playlist, cookies)
@@ -2015,7 +2233,7 @@ class App(QMainWindow):
                 continue
             missing = bool(h.get("path")) and not Path(h["path"]).exists()
             row = QTreeWidgetItem([h.get("title", ""), core.mode_label(h.get("mode", "")),
-                                   core.humanize_when(h.get("time", 0)), "missing" if missing else "✓"])
+                                   core.humanize_when(h.get("time", 0)), tr("missing") if missing else "✓"])
             row.setData(0, Qt.UserRole, i)
             row.setToolTip(0, h.get("url", ""))
             if missing:
@@ -2024,7 +2242,8 @@ class App(QMainWindow):
             self.hist.addTopLevelItem(row)
             shown += 1
         total = len(self.history)
-        self.hist_count.setText((f"{shown} of {total}" if needle else f"{total} downloads") if total else "")
+        self.hist_count.setText((tr("{shown} of {total}", shown=shown, total=total) if needle
+                                 else tr("{total} downloads", total=total)) if total else "")
 
     def history_rows(self) -> list[list[str]]:
         """What the History list shows, row by row."""
@@ -2043,13 +2262,13 @@ class App(QMainWindow):
 
     def build_hist_menu(self) -> QMenu:
         menu = QMenu(self)
-        menu.addAction("Open file", self.hist_open)
-        menu.addAction("Show in folder", self.hist_reveal)
+        menu.addAction(tr("Open file"), self.hist_open)
+        menu.addAction(tr("Show in folder"), self.hist_reveal)
         menu.addSeparator()
-        menu.addAction("Copy link", self.hist_copy)
-        menu.addAction("Download again", self.hist_again)
+        menu.addAction(tr("Copy link"), self.hist_copy)
+        menu.addAction(tr("Download again"), self.hist_again)
         menu.addSeparator()
-        menu.addAction("Remove from history", self.hist_remove)
+        menu.addAction(tr("Remove from history"), self.hist_remove)
         return menu
 
     def _hist_menu(self, pos) -> None:
@@ -2132,7 +2351,7 @@ class App(QMainWindow):
         self.menu_actions: dict[str, QAction] = {}
 
         def add(menu: QMenu, text: str, fn, shortcut=None, role=None) -> QAction:
-            action = QAction(text, self)
+            action = QAction(tr(text), self)
             action.triggered.connect(lambda _=False: fn())
             if shortcut is not None:
                 action.setShortcut(QKeySequence(shortcut))
@@ -2146,7 +2365,7 @@ class App(QMainWindow):
             group = QActionGroup(self)
             actions = {}
             for text, value in entries:
-                action = QAction(text, self, checkable=True)
+                action = QAction(tr(text), self, checkable=True)
                 action.setMenuRole(QAction.NoRole)
                 group.addAction(action)
                 menu.addAction(action)
@@ -2160,7 +2379,7 @@ class App(QMainWindow):
             show()
             var.watch(show)
 
-        m = bar.addMenu("&File")
+        m = bar.addMenu(tr("&File"))
         add(m, "Paste links", self._on_global_paste_menu)
         add(m, "Import list …", self.on_import, QKeySequence.Open)
         m.addSeparator()
@@ -2168,7 +2387,7 @@ class App(QMainWindow):
         m.addSeparator()
         add(m, "Quit", self.on_close, QKeySequence.Quit, QAction.QuitRole)
 
-        m = bar.addMenu("&Queue")
+        m = bar.addMenu(tr("&Queue"))
         add(m, "Download / resume all", self.start_all, "Ctrl+Return")
         add(m, "Pause all", self.pause_all, "Ctrl+.")
         add(m, "Cancel running", self.cancel_running)
@@ -2179,13 +2398,18 @@ class App(QMainWindow):
         add(m, "Move up", lambda: self.move_selected(-1))
         add(m, "Move down", lambda: self.move_selected(1))
         m.addSeparator()
+        sort = m.addMenu(tr("Sort by"))
+        for name in self.SORT_KEYS:
+            add(sort, name, lambda name=name: self.sort_queue(name), role=QAction.NoRole)
+        add(m, "Search …", self.focus_search, QKeySequence.Find)
+        m.addSeparator()
         add(m, "Start at a set time …", self.schedule_start)
-        radio(m.addMenu("When the queue is done"), self.after_var,
+        radio(m.addMenu(tr("When the queue is done")), self.after_var,
               (("Do nothing", "none"), ("Put the computer to sleep", "sleep"), ("Shut the computer down", "shutdown")))
         m.addSeparator()
         add(m, "Clear finished", self.clear_finished)
 
-        m = bar.addMenu("&View")
+        m = bar.addMenu(tr("&View"))
         radio(m, self.theme_mode, (("Follow system theme", "system"), ("Light theme", "light"),
                                    ("Dark theme", "dark")), after=self.set_theme_mode)
         m.addSeparator()
@@ -2193,18 +2417,26 @@ class App(QMainWindow):
         for i, name in enumerate(("Queue", "History", "Log")):
             add(m, f"Show {name}", lambda i=i: self.select_tab(i), f"Ctrl+{i + 1}")
 
-        m = bar.addMenu("&Tools")
+        m = bar.addMenu(tr("&Tools"))
+        add(m, "Subscriptions …", self.open_subscriptions)
+        m.addSeparator()
         add(m, "Update yt-dlp", self.on_update_ytdlp)
         add(m, "Get ffmpeg tools (ffmpeg + ffprobe) …", self.get_ffmpeg_tools)
         add(m, f"Check for {APP_NAME} updates …", self.check_app_update_manually, role=QAction.NoRole)
         m.addSeparator()
         add(m, "Open settings folder", lambda: core.open_folder(core.data_dir()), role=QAction.NoRole)
 
-        m = bar.addMenu("&Help")
+        m = bar.addMenu(tr("&Help"))
         add(m, "Project page", lambda: webbrowser.open(f"https://github.com/{core.REPO}"))
         add(m, "Report a problem", lambda: webbrowser.open(f"https://github.com/{core.REPO}/issues"))
         m.addSeparator()
         add(m, f"About {APP_NAME}", self.show_about, role=QAction.AboutRole)
+
+    def focus_search(self) -> None:
+        self.select_tab(0)
+        self.queue_search.setVisible(True)
+        self.queue_search.setFocus()
+        self.queue_search.selectAll()
 
     def menu_titles(self) -> dict[str, list[str]]:
         """The entries of the menu bar, per menu (separators left out)."""

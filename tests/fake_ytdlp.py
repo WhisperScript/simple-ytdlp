@@ -80,7 +80,22 @@ def run_info():
         image = "missing.jpg"
     if "hours" in url:
         duration = 3 * 3600 + 25 * 60 + 9
-    emit(json.dumps({"title": title, "uploader": uploader, "duration": duration, "thumbnail": thumb(image)}))
+    info = {"title": title, "uploader": uploader, "duration": duration, "thumbnail": thumb(image)}
+    if "sd480" in url:                         # an old video: nothing above 480p
+        info["formats"] = [
+            {"format_id": "135", "height": 480, "vcodec": "avc1", "acodec": "none", "tbr": 900, "filesize": 20_000_000},
+            {"format_id": "134", "height": 360, "vcodec": "avc1", "acodec": "none", "tbr": 500, "filesize": 11_000_000},
+            {"format_id": "sb0", "height": 90, "vcodec": "none", "acodec": "none", "format_note": "storyboard"},
+            {"format_id": "140", "vcodec": "none", "acodec": "mp4a", "abr": 128, "filesize": 3_000_000}]
+    elif "noformats" not in url:
+        info["formats"] = [
+            {"format_id": "313", "height": 2160, "vcodec": "vp9", "acodec": "none", "tbr": 12000, "filesize": 300_000_000},
+            {"format_id": "137", "height": 1080, "vcodec": "avc1", "acodec": "none", "tbr": 4000, "filesize": 100_000_000},
+            {"format_id": "248", "height": 1080, "vcodec": "vp9", "acodec": "none", "tbr": 2500, "filesize": 60_000_000},
+            {"format_id": "136", "height": 720, "vcodec": "avc1", "acodec": "none", "tbr": 2000},
+            {"format_id": "18", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "tbr": 500, "filesize": 12_000_000},
+            {"format_id": "140", "vcodec": "none", "acodec": "mp4a", "abr": 128, "filesize": 4_000_000}]
+    emit(json.dumps(info))
 
 
 def runs_so_far():
