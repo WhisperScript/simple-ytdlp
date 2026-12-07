@@ -19,6 +19,8 @@ import threading
 import time
 import urllib.request
 import zipfile
+
+from .i18n import tr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -688,7 +690,7 @@ def friendly_error(text: str) -> str:
     """A short human explanation for a yt-dlp error line (the line itself if nothing matches)."""
     for pattern, message in FRIENDLY_ERRORS:
         if re.search(pattern, text or "", re.I):
-            return message
+            return tr(message)
     return text
 
 
@@ -953,6 +955,7 @@ def parse_info(data: dict) -> dict:
     info = {"title": data.get("title") or "", "uploader": data.get("uploader") or data.get("channel") or "",
             "duration": data.get("duration"), "thumbnail": thumb, "is_playlist": False, "entries": [],
             "live": bool(data.get("is_live")) or data.get("live_status") in ("is_live", "is_upcoming")}
+    info["heights"], info["sizes"] = format_summary(data.get("formats") or [], data.get("duration"))
     if data.get("_type") == "playlist" or "entries" in data:
         info["is_playlist"] = True
         for e in data.get("entries") or []:
@@ -970,7 +973,7 @@ def parse_info(data: dict) -> dict:
 
 
 def fetch_info(url: str, *, no_playlist: bool = False, cookies_browser: str = "",
-               timeout: int = 90) -> dict | None:
+               timeout: int = 90, newest: int = 0) -> dict | None:
     """Title, channel, duration, thumbnail URL (and the entries of a playlist) for a URL,
     without downloading anything. None if yt-dlp cannot read the URL."""
     base = find_ytdlp()
@@ -981,6 +984,8 @@ def fetch_info(url: str, *, no_playlist: bool = False, cookies_browser: str = ""
     cmd += cookie_args(cookies_browser)
     if no_playlist:
         cmd += ["--no-playlist"]
+    if newest:                                 # only the first entries of a long channel (see subscriptions)
+        cmd += ["--playlist-items", f"1:{int(newest)}"]
     try:
         r = subprocess.run(cmd + ["--", url], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=timeout, **_no_window())
@@ -1127,22 +1132,79 @@ def overrides_summary(o: dict) -> str:
     """Short text for the changes a queue item has compared to the main-window settings."""
     parts = []
     if o.get("mode") in MODES:
-        parts.append(MODES[o["mode"]].split(" - ", 1)[-1])
+        parts.append(tr(MODES[o["mode"]].split(" - ", 1)[-1]))
+    elif valid_mode(o.get("mode")):
+        parts.append(tr("max. {height}p", height=o["mode"][5:]))
     if o.get("format"):
-        parts.append("format " + o["format"])
+        parts.append(tr("format") + " " + o["format"])
     if o.get("section"):
-        parts.append("cut " + o["section"].lstrip("*").replace("-inf", "-end"))
+        parts.append(tr("cut") + " " + o["section"].lstrip("*").replace("-inf", "-" + tr("end")))
     if o.get("chapters"):
-        parts.append("chapters")
+        parts.append(tr("chapters"))
     if o.get("split"):
-        parts.append("split chapters")
+        parts.append(tr("split chapters"))
     if o.get("extra"):
-        parts.append("custom arguments")
+        parts.append(tr("custom arguments"))
     if "subs" in o:
-        parts.append("subtitles" if o["subs"] else "no subtitles")
+        parts.append(tr("subtitles" if o["subs"] else "no subtitles"))
     if o.get("name"):
-        parts.append("file named by quality")
+        parts.append(tr("file named by quality"))
     return "  ·  ".join(parts)
+
+
+# ---------------------------------------------------------------- Subscriptions
+
+SUBSCRIPTIONS_FILE = data_dir() / "subscriptions.json"
+SUBSCRIPTION_INTERVAL = 3 * 3600               # how often (seconds) channels and playlists are checked for new videos
+SUBSCRIPTION_NEWEST = 30                       # how many of the newest entries a check looks at
+SEEN_MAX = 600
+
+
+def load_subscriptions() -> list[dict]:
+    try:
+        data = json.loads(SUBSCRIPTIONS_FILE.read_text(encoding="utf-8"))
+        return [d for d in data if isinstance(d, dict) and d.get("url")] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_subscriptions(subs: list[dict]) -> None:
+    try:
+        SUBSCRIPTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SUBSCRIPTIONS_FILE.write_text(json.dumps(subs, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def subscription_url(url: str) -> str:
+    """The address to watch: for a YouTube channel its list of videos (the channel page itself lists tabs)."""
+    url = url.strip()
+    m = re.fullmatch(r"(https?://(?:www\.|m\.)?youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+))/?",
+                     url)
+    return m.group(1) + "/videos" if m else url
+
+
+def new_subscription(url: str, info: dict, mode: str) -> dict:
+    """A subscription to a channel or playlist. What it contains today counts as seen: only videos that appear
+    later are downloaded."""
+    return {"url": url, "title": info.get("title") or url, "mode": mode, "added": time.time(), "checked": time.time(),
+            "seen": [url_key(e["url"]) for e in info.get("entries") or []][:SEEN_MAX]}
+
+
+def unseen_entries(sub: dict, entries: list[dict]) -> list[dict]:
+    """The entries of a fresh look at the channel that the subscription has not seen yet (oldest first, so they
+    are downloaded in the order they came out); they are remembered as seen."""
+    seen = list(sub.get("seen") or [])
+    known = set(seen)
+    fresh = []
+    for e in entries:
+        key = url_key(e["url"])
+        if key not in known:
+            known.add(key)
+            fresh.append(e)
+    sub["seen"] = ([url_key(e["url"]) for e in fresh] + seen)[:SEEN_MAX]
+    sub["checked"] = time.time()
+    return fresh[::-1]
 
 
 HISTORY_FILE = data_dir() / "history.json"
@@ -1236,15 +1298,72 @@ UI_QUALITY = {
 }
 
 
+def valid_mode(mode) -> bool:
+    """A mode of the list, or 'video<height>' for any height a video happens to have (video360, video240, ...)."""
+    return isinstance(mode, str) and (mode in MODES or re.fullmatch(r"video[1-9]\d{1,3}", mode) is not None)
+
+
 def quality_label(mode: str) -> str:
+    if mode not in UI_QUALITY and valid_mode(mode):
+        return f"Up to {mode[5:]}p"
     return UI_QUALITY.get(mode, mode)
 
 
 def mode_label(mode: str) -> str:
     """'Video · Up to 1080p' - for places that do not show the Video/Audio switch next to it."""
-    if mode not in UI_QUALITY:
+    if not valid_mode(mode):
         return ""
-    return ("Audio" if mode in AUDIO_MODES else "Video") + " · " + UI_QUALITY[mode]
+    return tr("Audio" if mode in AUDIO_MODES else "Video") + " · " + tr(quality_label(mode))
+
+
+def format_summary(formats: list, duration=None) -> tuple[list[int], dict]:
+    """What a video is available in: its heights (largest first) and how big a download would be - sizes[str(h)]
+    for the best video of that height together with the best sound, sizes['audio'] for the sound alone. Sizes
+    are estimates (bytes); a height whose size is unknown is missing from sizes."""
+    def size(f: dict) -> int:
+        known = f.get("filesize") or f.get("filesize_approx")
+        if known:
+            return int(known)
+        rate = f.get("tbr") or (f.get("vbr") or 0) + (f.get("abr") or 0)
+        return int(rate * 125 * duration) if rate and duration else 0       # kbit/s -> bytes
+
+    def rate(f: dict) -> float:
+        return float(f.get("tbr") or f.get("vbr") or f.get("abr") or 0)
+
+    video, audio = {}, None
+    for f in formats or []:
+        if not isinstance(f, dict) or str(f.get("format_note") or "").lower() == "storyboard":
+            continue
+        has_video = f.get("vcodec") not in (None, "none") and f.get("height")
+        has_audio = f.get("acodec") not in (None, "none")
+        if has_video:
+            h = int(f["height"])
+            if h >= 100 and (h not in video or rate(f) > rate(video[h])):
+                video[h] = f
+        elif has_audio and (audio is None or rate(f) > rate(audio)):
+            audio = f
+    sound = size(audio) if audio else 0
+    sizes = {}
+    for h, f in video.items():
+        own = size(f)
+        if own:
+            sizes[str(h)] = own + (sound if f.get("acodec") in (None, "none") else 0)
+    if sound:
+        sizes["audio"] = sound
+    return sorted(video, reverse=True), sizes
+
+
+def chosen_height(heights: list[int], mode: str) -> int | None:
+    """The height a video mode ends up with for a video that has these heights (None: unknown, or audio)."""
+    if not heights or mode in AUDIO_MODES:
+        return None
+    limit = re.fullmatch(r"video(\d+)", mode)
+    fitting = [h for h in heights if not limit or h <= int(limit.group(1))]
+    return max(fitting) if fitting else max(heights)       # nothing that small: yt-dlp takes what there is
+
+
+def height_name(h: int) -> str:
+    return {2160: "4K", 4320: "8K"}.get(h, f"{h}p")
 
 
 def fit_text(measure, text: str, max_px: int, ellipsis: str = "…") -> str:
@@ -1284,11 +1403,11 @@ def humanize_when(ts: float, now: float | None = None) -> str:
     days = (datetime.date(n.tm_year, n.tm_mon, n.tm_mday) - datetime.date(t.tm_year, t.tm_mon, t.tm_mday)).days
     clock = time.strftime("%H:%M", t)
     if days == 0:
-        return f"Today {clock}"
+        return tr("Today {clock}", clock=clock)
     if days == 1:
-        return f"Yesterday {clock}"
+        return tr("Yesterday {clock}", clock=clock)
     if 1 < days < 7:
-        return time.strftime("%a", t) + f" {clock}"
+        return tr(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[t.tm_wday]) + f" {clock}"
     return time.strftime("%Y-%m-%d", t)
 
 
@@ -1322,16 +1441,16 @@ def summary_options(counts: dict, speed: float = 0.0) -> list[str]:
     def build(short: bool, with_speed: bool, with_done: bool) -> str:
         parts = []
         if counts.get("downloading"):
-            parts.append(f"{counts['downloading']} " + ("active" if short else "downloading")
+            parts.append(f"{counts['downloading']} " + tr("active" if short else "downloading")
                          + (f" · {fmt_rate(speed)}" if with_speed and speed else ""))
         if counts.get("paused"):
-            parts.append(f"{counts['paused']} paused")
+            parts.append(f"{counts['paused']} " + tr("paused"))
         if waiting:
-            parts.append(f"{waiting} " + ("queued" if short else "waiting"))
+            parts.append(f"{waiting} " + tr("queued" if short else "waiting"))
         if finished and with_done:
-            parts.append(f"{finished} done")
+            parts.append(f"{finished} " + tr("done"))
         if counts.get("failed"):
-            parts.append(f"{counts['failed']} failed")
+            parts.append(f"{counts['failed']} " + tr("failed"))
         return (" · " if short else "  ·  ").join(parts)
 
     options = [build(False, True, True), build(False, False, True), build(True, False, True),
@@ -1800,6 +1919,8 @@ class Item:
         self.error = ""
         self.mode = ""
         self.overrides: dict = {}              # per-item changes, see ItemDialog
+        self.heights: list[int] = []           # the heights this video is available in (empty: not known)
+        self.sizes: dict = {}                  # estimated download sizes, see format_summary
         self.stop = threading.Event()
         self.removed = False
         self.dests: list[str] = []             # files yt-dlp writes for this item (their '.part' files hold the partial data)
@@ -1813,6 +1934,11 @@ class Item:
     def key(self) -> str:
         """Which download this is: the video and the format - the same video in another format is another card."""
         return f"{self.vkey}|{self.overrides.get('mode') or self.added_mode}"
+
+    @property
+    def wanted_mode(self) -> str:
+        """The format this item is downloaded in: what was chosen for it, else what the window was set to."""
+        return self.overrides.get("mode") or self.added_mode or "video"
 
     @property
     def active(self) -> bool:
@@ -1848,24 +1974,77 @@ class Jobs:
                 pass
 
 
+def estimated_size(it: Item, mode: str | None = None) -> int:
+    """About how many bytes the item's download will have in a mode (0: unknown). A cut-out part, a format picked
+    by hand or a live stream cannot be estimated."""
+    mode = mode or it.wanted_mode
+    if it.live or it.overrides.get("section") or it.overrides.get("format"):
+        return 0
+    if mode in AUDIO_MODES:
+        return int(it.sizes.get("audio") or 0)
+    h = chosen_height(it.heights, mode)
+    return int(it.sizes.get(str(h)) or 0) if h else 0
+
+
+def quality_chip(it: Item) -> str:
+    """What the quality button of a card says: the resolution the download will really have, or the audio format."""
+    mode = it.wanted_mode
+    if it.overrides.get("format"):
+        return tr("Custom")
+    if mode in AUDIO_MODES:
+        return quality_label(mode).split(" ")[0]
+    h = chosen_height(it.heights, mode)
+    if h:
+        return height_name(h)
+    return tr("Best") if mode == "video" else height_name(int(mode[5:]))
+
+
+def quality_choices(it: Item) -> list:
+    """The entries of a card's quality menu: (mode, text) pairs, None for a separating line. For a video whose
+    formats are known only the resolutions it really has are offered."""
+    def with_size(text: str, mode: str) -> str:
+        size = estimated_size(it, mode) if not it.overrides.get("format") else 0
+        return f"{text}  ·  ~{fmt_size(size)}" if size else text
+
+    out: list = []
+    if it.heights:
+        top = it.heights[0]
+        out.append(("video", with_size(tr("Best available ({height})", height=height_name(top)), "video")))
+        out += [(f"video{h}", with_size(height_name(h), f"video{h}")) for h in it.heights[1:]]
+    else:
+        out += [(m, tr(quality_label(m))) for m in MODES if m not in AUDIO_MODES]
+    out.append(None)
+    out += [(m, with_size(tr("Audio only") + "  ·  " + quality_label(m), m)) for m in AUDIO_MODES]
+    return out
+
+
+def can_change_quality(it: Item) -> bool:
+    return it.status in ("queued", "failed", "cancelled") and not it.live
+
+
 def status_text(it: Item) -> str:
     """The status line of a queue card."""
     st = it.status
     if st == "fetching":
-        return "Loading info …"
+        return tr("Loading info …")
     if st == "queued":
         if it.retry_at > time.time():
-            return (f"Connection problem - retrying in {max(int(it.retry_at - time.time()) + 1, 1)} s "
-                    f"({it.retries}/{len(AUTO_RETRY_DELAYS)})")
-        return "Waiting - live stream, records until it ends" if it.live else "Waiting"
+            return tr("Connection problem - retrying in {seconds} s ({attempt}/{attempts})",
+                      seconds=max(int(it.retry_at - time.time()) + 1, 1), attempt=it.retries,
+                      attempts=len(AUTO_RETRY_DELAYS))
+        if it.live:
+            return tr("Waiting - live stream, records until it ends")
+        size = estimated_size(it)
+        return tr("Waiting") + ("  ·  " + tr("about {size}", size=fmt_size(size)) if size else "")
     if st == "paused":
         kept = partial_size(it.dests)
-        return f"Paused at {it.pct:.0f}%" + (f"  ·  {fmt_size(kept)} kept" if kept else "")
+        return tr("Paused at {percent}%", percent=f"{it.pct:.0f}") + (
+            "  ·  " + tr("{size} kept", size=fmt_size(kept)) if kept else "")
     if st == "downloading":
         if it.pause_requested:
-            return "Pausing …"
+            return tr("Pausing …")
         if it.pct >= 100:
-            return "Processing …"
+            return tr("Processing …")
         parts = [("↻ " if it.resumed else "") + f"{it.pct:.0f}%"]
         if it.size:
             parts.append(it.size)
@@ -1875,13 +2054,13 @@ def status_text(it: Item) -> str:
             parts.append(f"ETA {it.eta}")
         return "  ·  ".join(parts)
     if st == "done":
-        return "✓ Done" + (f"  ·  {it.size}" if it.size else "")
+        return "✓ " + tr("Done") + (f"  ·  {it.size}" if it.size else "")
     if st == "skipped":
-        return "✓ Already downloaded"
+        return "✓ " + tr("Already downloaded")
     if st == "failed":
-        return "✗ " + (friendly_error(it.error) if it.error else "Failed")
+        return "✗ " + (friendly_error(it.error) if it.error else tr("Failed"))
     kept = partial_size(it.dests)
-    return "Cancelled" + (f"  ·  {fmt_size(kept)} kept" if kept else "")
+    return tr("Cancelled") + ("  ·  " + tr("{size} kept", size=fmt_size(kept)) if kept else "")
 
 
 def card_meta(it: Item) -> str:

@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import urllib.request
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QAbstractItemView, QListView, QStyledItemDelegate, QToolTip
+from PySide6.QtCore import (QAbstractListModel, QEvent, QMimeData, QModelIndex, QPoint, QRect, QRectF, QSize, Qt,
+                            QTimer, QUrl)
+from PySide6.QtGui import (QColor, QDrag, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen,
+                           QPixmap)
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QListView, QStyledItemDelegate, QToolTip
 
 from .. import core
+from ..i18n import tr
 from .theme import COLORS, STATUS_COLOR, current_theme
 
 THUMB_W, THUMB_H = 128, 72
 CARD_H, CARD_GAP = 92, 8
 BTN_W, MORE_W, BTN_H = 110, 40, 30
+QUALITY_W = 78                                  # the quality button of a waiting card
+BUTTONS = ("primary", "more", "quality")        # the parts of a card that act like buttons
 TEXT_X = 166                                    # where the text starts (after strip and thumbnail)
 
 
@@ -59,7 +64,11 @@ def card_layout(item: core.Item, width: int, fonts: Fonts) -> dict:
     has_bar = item.status in ("fetching", "downloading", "paused")
     more = QRect(width - 12 - MORE_W, (CARD_H - BTN_H) // 2, MORE_W, BTN_H)
     primary = QRect(more.left() - 6 - BTN_W, more.top(), BTN_W, BTN_H)
-    tw = max(primary.left() - 14 - TEXT_X, 40)
+    quality, chip = None, ""
+    if core.can_change_quality(item):          # the resolution / audio format, changeable while it waits
+        chip = core.quality_chip(item)
+        quality = QRect(primary.left() - 6 - QUALITY_W, more.top(), QUALITY_W, BTN_H)
+    tw = max((quality or primary).left() - 14 - TEXT_X, 40)
     block = th + mh + sh + (10 if has_bar else 0)
     top = 10 + (THUMB_H - block) // 2
     texts = {"title": item.title, "meta": core.card_meta(item), "status": core.status_text(item)}
@@ -71,8 +80,8 @@ def card_layout(item: core.Item, width: int, fonts: Fonts) -> dict:
            "title": QRect(TEXT_X, top, tw, th), "meta": QRect(TEXT_X, top + th, tw, mh),
            "status": QRect(TEXT_X, top + th + mh, tw, sh), "primary": primary, "more": more,
            "bar": QRect(TEXT_X, top + th + mh + sh + 5, tw, 3) if has_bar else None,
-           "text": shown, "full": texts, "primary_text": core.PRIMARY_ACTION[item.status], "badge": None,
-           "badge_text": ""}
+           "text": shown, "full": texts, "primary_text": tr(core.PRIMARY_ACTION[item.status]), "badge": None,
+           "badge_text": "", "quality": quality, "quality_text": chip}
     if item.duration or item.live:
         text = "LIVE" if item.live else core.fmt_duration(item.duration)
         bw, bh = fm["badge"].horizontalAdvance(text) + 10, fm["badge"].height() + 2
@@ -82,17 +91,19 @@ def card_layout(item: core.Item, width: int, fonts: Fonts) -> dict:
 
 
 class QueueModel(QAbstractListModel):
-    def __init__(self, app):
-        super().__init__(app)
-        self.app = app
+    """The rows of the list: the window's items, or those of them that match the search."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
 
     def rowCount(self, parent=QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self.app.items)
+        return 0 if parent.isValid() else len(self.view.rows)
 
     def data(self, index, role=Qt.DisplayRole):
-        if not index.isValid() or index.row() >= len(self.app.items):
+        if not index.isValid() or index.row() >= len(self.view.rows):
             return None
-        item = self.app.items[index.row()]
+        item = self.view.rows[index.row()]
         if role == Qt.UserRole:
             return item
         if role in (Qt.DisplayRole, Qt.AccessibleTextRole):        # what a screen reader says
@@ -162,7 +173,10 @@ class CardDelegate(QStyledItemDelegate):
                                          bar.height()), 1.5, 1.5)
         # buttons
         p.setFont(fonts.status)
-        for name, text in (("primary", lay["primary_text"]), ("more", "⋯")):
+        buttons = [("primary", lay["primary_text"]), ("more", "⋯")]
+        if lay["quality"] is not None:
+            buttons.append(("quality", lay["quality_text"] + "  ▾"))
+        for name, text in buttons:
             state = view.button_state(item, name)
             p.setPen(QPen(QColor(c["accent"] if state == "focus" else c["border"]), 1))
             p.setBrush(QColor(c["down"] if state == "down" else c["hover"] if state == "hover" else c["surface"]))
@@ -207,7 +221,9 @@ class QueueView(QListView):
         self.app = app
         self.setObjectName("queue")
         self.fonts = Fonts(self.font())
-        self.model_ = QueueModel(app)
+        self.rows: list = []                   # what is shown, top to bottom
+        self.press: tuple | None = None        # (item, position) of a press that may become a drag
+        self.model_ = QueueModel(self)
         self.setModel(self.model_)
         self.setItemDelegate(CardDelegate(self))
         self.setUniformItemSizes(True)
@@ -234,6 +250,7 @@ class QueueView(QListView):
         bar = self.verticalScrollBar()
         pos = bar.value()
         self.model_.beginResetModel()
+        self.rows = self.app.shown_items()
         self.model_.endResetModel()
         bar.setValue(min(pos, bar.maximum()))
         self._animate()
@@ -243,7 +260,7 @@ class QueueView(QListView):
     def touch(self, item) -> None:
         """One item changed: repaint its card."""
         try:
-            row = self.app.items.index(item)
+            row = self.rows.index(item)
         except ValueError:
             return
         self.viewport().update(self.visualRect(self.model_.index(row)))
@@ -254,8 +271,8 @@ class QueueView(QListView):
         self._animate()
 
     def scroll_to(self, item) -> None:
-        if item in self.app.items:
-            self.scrollTo(self.model_.index(self.app.items.index(item)), QAbstractItemView.EnsureVisible)
+        if item in self.rows:
+            self.scrollTo(self.model_.index(self.rows.index(item)), QAbstractItemView.EnsureVisible)
 
     def card(self, item) -> dict:
         """The card's layout as it is painted (texts, rectangles in viewport coordinates under 'at')."""
@@ -265,15 +282,15 @@ class QueueView(QListView):
         return lay
 
     def item_rect(self, item) -> QRect:
-        return self.visualRect(self.model_.index(self.app.items.index(item)))
+        return self.visualRect(self.model_.index(self.rows.index(item))) if item in self.rows else QRect()
 
     def visible_items(self) -> list:
         area = self.viewport().rect()
         first, last = self.indexAt(area.topLeft() + QPoint(4, 1)), self.indexAt(area.bottomLeft() + QPoint(4, -1))
         if not first.isValid():
             return []
-        end = last.row() if last.isValid() else len(self.app.items) - 1
-        return self.app.items[first.row():end + 1]
+        end = last.row() if last.isValid() else len(self.rows) - 1
+        return self.rows[first.row():end + 1]
 
     def set_base_font(self, font: QFont) -> None:
         self.fonts = Fonts(font)
@@ -308,8 +325,8 @@ class QueueView(QListView):
             return None, ""
         lay = card_layout(item, rect.width(), self.fonts)
         local = pos - rect.topLeft()
-        for part in ("primary", "more", "title", "status"):
-            if lay[part].contains(local):
+        for part in ("primary", "more", "quality", "title", "status"):
+            if lay[part] is not None and lay[part].contains(local):
                 return item, part
         return item, ""
 
@@ -325,9 +342,24 @@ class QueueView(QListView):
             self.viewport().setCursor(Qt.PointingHandCursor if key else Qt.ArrowCursor)
             self.viewport().update()
 
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.rows and self.app.items:   # the search hides everything
+            p = QPainter(self.viewport())
+            p.setPen(QColor(COLORS[current_theme()]["muted"]))
+            p.drawText(self.viewport().rect().adjusted(0, 40, 0, 0), Qt.AlignHCenter | Qt.AlignTop,
+                       tr("No download matches the search"))
+            p.end()
+
     def mouseMoveEvent(self, event) -> None:
+        if self.press is not None and event.buttons() & Qt.LeftButton:
+            item, start = self.press
+            if (event.position().toPoint() - start).manhattanLength() >= QApplication.startDragDistance():
+                self.press = None
+                self.start_drag(item)
+                return
         item, part = self.target(event.position().toPoint())
-        self._set_hover((item.id, part) if item is not None and part in ("primary", "more") else None)
+        self._set_hover((item.id, part) if item is not None and part in BUTTONS else None)
 
     def leaveEvent(self, event) -> None:
         self._set_hover(None)
@@ -340,14 +372,30 @@ class QueueView(QListView):
             return
         if item is None:
             self.app.clear_selection()
-        elif part in ("primary", "more"):
+        elif part in BUTTONS:
             self.down = self.hover = (item.id, part)
             self.viewport().update()
         else:
             mods = event.modifiers()
             self.app.row_click(item, shift=bool(mods & Qt.ShiftModifier), toggle=bool(mods & Qt.ControlModifier))
+            self.press = (item, event.position().toPoint())
+
+    def start_drag(self, item) -> bool:
+        """Drag the finished file(s) out of the window - into a folder, a chat, an editor. True if a drag started."""
+        files = self.app.drag_files(item)
+        if not files:
+            return False
+        data = QMimeData()
+        data.setUrls([QUrl.fromLocalFile(f) for f in files])
+        drag = QDrag(self)
+        drag.setMimeData(data)
+        if isinstance(item.thumb, QPixmap) and not item.thumb.isNull():
+            drag.setPixmap(item.thumb.scaledToWidth(96, Qt.SmoothTransformation))
+        drag.exec(Qt.CopyAction)
+        return True
 
     def mouseReleaseEvent(self, event) -> None:
+        self.press = None
         down, self.down = self.down, None
         self.viewport().update()
         if down is None or event.button() != Qt.LeftButton:
@@ -358,12 +406,15 @@ class QueueView(QListView):
                 self.app.card_primary(item)
             else:
                 rect = self.card(item)
-                at = rect["at"].topLeft() + rect["more"].bottomLeft()
-                self.app.card_menu(item, self.viewport().mapToGlobal(at))
+                at = self.viewport().mapToGlobal(rect["at"].topLeft() + rect[part].bottomLeft())
+                if part == "quality":
+                    self.app.quality_menu(item, at)
+                else:
+                    self.app.card_menu(item, at)
 
     def mouseDoubleClickEvent(self, event) -> None:
         item, part = self.target(event.position().toPoint())
-        if event.button() == Qt.LeftButton and item is not None and part not in ("primary", "more"):
+        if event.button() == Qt.LeftButton and item is not None and part not in BUTTONS:
             self.app.card_activate(item)
 
     def contextMenuEvent(self, event) -> None:
@@ -380,7 +431,9 @@ class QueueView(QListView):
             text = ""
             if item is not None:
                 if part == "more":
-                    text = "More actions (or right-click the card)"
+                    text = tr("More actions (or right-click the card)")
+                elif part == "quality":
+                    text = tr("Choose the quality for this download")
                 elif part == "status" and item.status == "failed":
                     text = item.error
                 elif part == "title":
@@ -394,7 +447,7 @@ class QueueView(QListView):
 
     def focusInEvent(self, event) -> None:
         super().focusInEvent(event)
-        if self.app.cursor is None and self.app.items and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+        if self.app.cursor is None and self.rows and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
             self.app.key_move(0)               # arriving with Tab: the first card is the current one
         self.viewport().update()
 

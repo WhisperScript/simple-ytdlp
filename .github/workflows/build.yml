@@ -233,9 +233,32 @@ jobs:
           name: simple-ytdlp-extension
           path: simple-ytdlp-extension*.zip
 
+  # What winget and Homebrew need to offer this version (published by hand, see the README).
+  manifests:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          pattern: simple-ytdlp-*
+          merge-multiple: true
+      - name: winget manifest and Homebrew cask
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          python3 packaging/make_manifests.py "${VERSION:-0.0}" manifests files/simple-ytdlp-setup.exe files/simple-ytdlp-macos.dmg files/simple-ytdlp-macos-intel.dmg
+          cd manifests && zip -r ../simple-ytdlp-package-manifests.zip .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: simple-ytdlp-package-manifests
+          path: simple-ytdlp-package-manifests.zip
+
   release:
     if: ${{ needs.prepare.outputs.tag != '' }}
-    needs: [prepare, build, extension]
+    needs: [prepare, build, extension, manifests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

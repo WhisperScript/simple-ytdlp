@@ -245,6 +245,9 @@ class Shots:
         item = self.mod.Item(f"https://video.example/watch?v={key}")
         item.title, item.uploader, item.duration = title, channel, seconds
         item.thumb, item.thumb_state, item.status = self.thumbs[key], "done", status
+        item.heights = [2160, 1440, 1080, 720, 480] if "4K" in title else [1080, 720, 480, 360]
+        megabyte = seconds * 1024 * 1024 // 60                       # a made-up but plausible size per minute
+        item.sizes = {str(h): megabyte * h // 90 for h in item.heights} | {"audio": megabyte}
         for name, value in fields.items():
             setattr(item, name, value)
         self.app.items.append(item)

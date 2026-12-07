@@ -81,7 +81,7 @@ def start_app(settings: dict, **kwargs):
         raise RuntimeError(f"refusing to clear {data}: it is not inside {_cache['home']}")
     shutil.rmtree(data, ignore_errors=True)
     data.mkdir(parents=True, exist_ok=True)
-    core.save_settings({"theme": "dark", **settings})
+    core.save_settings({"theme": "dark", "language": "en", **settings})
     kwargs.setdefault("tray", False)                     # no real notification-area icon in tests
     app = gui().App(**kwargs)
     app.resize(920, 760)
@@ -133,3 +133,10 @@ def close_app(app) -> None:
     app.close()
     app.deleteLater()
     pump(QApplication.instance(), 20)
+
+
+def dump_texts(path) -> None:
+    """Write every text the program showed during this run (needs SIMPLE_YTDLP_COLLECT_TEXTS=1): the list a
+    translation has to cover."""
+    i18n = importlib.import_module("simple_ytdlp.i18n")
+    Path(path).write_text("\n".join(repr(t) for t in i18n.seen_texts()), encoding="utf-8")

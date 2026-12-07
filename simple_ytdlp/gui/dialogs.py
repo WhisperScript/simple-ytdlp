@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFor
                                QWidget)
 
 from .. import core
-from .theme import Binder, Switch, Var, icon_pixmap, muted, segments
+from ..i18n import LANGUAGES, tr
+from .theme import Binder, Switch, Var, icon_pixmap, localize, muted, segments
 
 
 def accent(button: QPushButton) -> QPushButton:
@@ -72,6 +73,7 @@ class PlaylistDialog(QDialog):
         foot.addWidget(self.add_btn)
         box.addLayout(foot)
         self._update_count()
+        localize(self)
 
     def _flip(self, row: QListWidgetItem) -> None:
         row.setCheckState(Qt.Unchecked if row.checkState() == Qt.Checked else Qt.Checked)
@@ -88,7 +90,7 @@ class PlaylistDialog(QDialog):
 
     def _update_count(self) -> None:
         n = sum(self.checked())
-        self.add_btn.setText(f"Add {n} to queue")
+        self.add_btn.setText(tr(f"Add {n} to queue"))
         self.add_btn.setEnabled(bool(n))
 
     def choose(self) -> None:
@@ -122,9 +124,12 @@ class ItemDialog(QDialog):
         form.setContentsMargins(0, 10, 0, 0)
         box.addLayout(form)
 
+        self.modes = list(core.MODES)
+        if core.valid_mode(o.get("mode")) and o["mode"] not in self.modes:     # a height picked on the card
+            self.modes.insert(0, o["mode"])
         self.mode_var = Var(core.mode_label(o.get("mode", "")) or self.DEFAULT_MODE)
         form.addRow("Download as", self.bind.combo(self.mode_var, QComboBox(),
-                                                   [self.DEFAULT_MODE, *[core.mode_label(k) for k in core.MODES]]))
+                                                   [self.DEFAULT_MODE, *[core.mode_label(k) for k in self.modes]]))
 
         line = QHBoxLayout()
         self.format_lbl = muted(QLabel())
@@ -199,9 +204,10 @@ class ItemDialog(QDialog):
         self._show_format()
 
     # -- format picker
+        localize(self)
 
     def _show_format(self) -> None:
-        self.format_lbl.setText(self.picked_format or "Automatic")
+        self.format_lbl.setText(self.picked_format or tr("Automatic"))
 
     def reset_format(self) -> None:
         self.picked_format = ""
@@ -213,7 +219,7 @@ class ItemDialog(QDialog):
         if self.rows:
             return
         self.pick_btn.setEnabled(False)
-        self.picker_msg.setText("Loading formats …")
+        self.picker_msg.setText(tr("Loading formats …"))
         cookies = self.app.cookies()
 
         def work():
@@ -227,7 +233,7 @@ class ItemDialog(QDialog):
             return
         self.pick_btn.setEnabled(True)
         if not rows:
-            self.picker_msg.setText("Could not read the formats of this link.")
+            self.picker_msg.setText(tr("Could not read the formats of this link."))
             return
         self.rows = rows
         for r in rows:
@@ -240,7 +246,7 @@ class ItemDialog(QDialog):
             self.tree.addTopLevelItem(row)
         for col in range(5):
             self.tree.resizeColumnToContents(col)
-        self.picker_msg.setText("Pick one row, or a video-only row plus an audio-only row.")
+        self.picker_msg.setText(tr("Pick one row, or a video-only row plus an audio-only row."))
 
     def _on_pick(self) -> None:
         chosen = self.tree.selectedItems()
@@ -266,7 +272,7 @@ class ItemDialog(QDialog):
         except ValueError:
             self.app.warn("Extra arguments", "Unbalanced quotes in the extra arguments.", parent=self)
             return
-        mode = next((k for k in core.MODES if core.mode_label(k) == self.mode_var.get()), "")
+        mode = next((k for k in self.modes if core.mode_label(k) == self.mode_var.get()), "")
         result = {"mode": mode, "format": self.picked_format, "section": section,
                   "start": self.start_var.get().strip(), "end": self.end_var.get().strip(),
                   "exact": self.exact_var.get(), "extra": extra, "split": self.split_var.get()}
@@ -308,7 +314,7 @@ class SettingsDialog(QDialog):
         self.nav.setObjectName("nav")
         self.nav.setFixedWidth(180)
         self.nav.setAccessibleName("Settings pages")
-        self.nav.addItems(self.PAGES)
+        self.nav.addItems([tr(page) for page in self.PAGES])
         self.nav.setSpacing(1)
         for i in range(self.nav.count()):
             self.nav.item(i).setSizeHint(QSize(0, 36))
@@ -338,6 +344,7 @@ class SettingsDialog(QDialog):
         app.sync_mode_options()                # e.g. subtitles are greyed out in audio mode
 
     # -- building blocks
+        localize(self)
 
     def row(self, title: str, control, hint: str = "") -> None:
         """One setting: its name (and a hint under it) at the left, the control at the right."""
@@ -395,6 +402,13 @@ class SettingsDialog(QDialog):
         app.theme_mode.watch(app.set_theme_mode)
         self._theme_watch = app.set_theme_mode
         self.row("Appearance", look, "System follows the light or dark setting of your computer.")
+        language = QComboBox()
+        language.addItem(tr("Same as the computer"), "system")
+        for code, name in LANGUAGES.items():
+            language.addItem(name, code)
+        self.bind.combo(app.language_var, language)
+        app.language_var.watch(self._language_changed)
+        self.row("Language", language, "Takes effect the next time the program starts.")
         self.rule()
         self.login_switch = self.switch("Start with the computer", app.login_var,
                                         "Starts quietly in the background when you log in.")
@@ -491,8 +505,13 @@ class SettingsDialog(QDialog):
             out += [w.text() for w in self.findChildren(kind)]
         return out + [self.nav.item(i).text() for i in range(self.nav.count())]
 
+    def _language_changed(self) -> None:
+        self.app.save_options()
+        self.app.toast("The language changes the next time you start the program")
+
     def _closed(self, _code=0) -> None:
         self.bind.release()
+        self.app.language_var.unwatch(self._language_changed)
         self.app.theme_mode.unwatch(self._theme_watch)
         self.app.subs_check = None
         self.app.profile_combo = None
@@ -538,6 +557,7 @@ class AboutDialog(QDialog):
         row.addWidget(close)
         box.addLayout(row)
         threading.Thread(target=self._collect, daemon=True).start()
+        localize(self)
 
     def _collect(self) -> None:
         try:
@@ -570,6 +590,97 @@ class AboutDialog(QDialog):
         self.app.toast("Copied to the clipboard - paste it into your bug report")
 
 
+class SubscriptionsDialog(QDialog):
+    """The channels and playlists whose new videos are downloaded by themselves."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.setWindowTitle("Subscriptions")
+        self.resize(640, 420)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(18, 16, 18, 14)
+        box.addWidget(heading("Subscriptions"))
+        hint = muted(QLabel("New videos of these channels and playlists are added to the queue and downloaded by "
+                            "themselves - checked when the program starts and every few hours while it runs."))
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+        add = QHBoxLayout()
+        add.setContentsMargins(0, 8, 0, 4)
+        self.link = QLineEdit()
+        self.link.setPlaceholderText("Link to a channel or playlist")
+        self.link.setAccessibleName("Link to a channel or playlist")
+        self.link.returnPressed.connect(self.subscribe)
+        self.add_btn = accent(QPushButton("Subscribe"))
+        self.add_btn.setDefault(False)
+        self.add_btn.clicked.connect(self.subscribe)
+        add.addWidget(self.link, 1)
+        add.addWidget(self.add_btn)
+        box.addLayout(add)
+        self.tree = QTreeWidget()
+        self.tree.setAccessibleName("Subscriptions")
+        self.tree.setHeaderLabels(["Channel or playlist", "Downloads as", "Last checked"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, header.ResizeMode.Stretch)
+        self.tree.setColumnWidth(1, 170)
+        self.tree.setColumnWidth(2, 130)
+        box.addWidget(self.tree, 1)
+        row = QHBoxLayout()
+        self.check_btn = QPushButton("Check now")
+        self.check_btn.clicked.connect(lambda: app.check_subscriptions(manual=True))
+        remove = QPushButton("Remove")
+        remove.clicked.connect(self.remove)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        row.addWidget(self.check_btn)
+        row.addWidget(remove)
+        row.addStretch(1)
+        row.addWidget(close)
+        box.addLayout(row)
+        self.refresh()
+        localize(self)
+
+    def refresh(self) -> None:
+        self.tree.clear()
+        for sub in self.app.subscriptions:
+            row = QTreeWidgetItem([sub.get("title") or sub["url"], core.mode_label(sub.get("mode", "")),
+                                   core.humanize_when(sub.get("checked", 0))])
+            row.setToolTip(0, sub["url"])
+            row.setData(0, Qt.UserRole, sub["url"])
+            self.tree.addTopLevelItem(row)
+
+    def rows(self) -> list[list[str]]:
+        return [[self.tree.topLevelItem(i).text(c) for c in range(3)] for i in range(self.tree.topLevelItemCount())]
+
+    def subscribe(self) -> None:
+        url = self.link.text().strip()
+        if not core.looks_like_url(url):
+            self.app.toast("That does not look like a link")
+            return
+        self.add_btn.setEnabled(False)
+        self.add_btn.setText(tr("Looking …"))
+        self.app.subscribe(url, done=self._subscribed)
+
+    def _subscribed(self, ok: bool) -> None:
+        try:
+            self.add_btn.setEnabled(True)
+            self.add_btn.setText(tr("Subscribe"))
+            if ok:
+                self.link.clear()
+            self.refresh()
+        except RuntimeError:                   # closed in the meantime
+            pass
+
+    def remove(self) -> None:
+        urls = {row.data(0, Qt.UserRole) for row in self.tree.selectedItems()}
+        if urls:
+            self.app.unsubscribe(urls)
+            self.refresh()
+
+
 class PowerDialog(QDialog):
     """Counts down before the computer sleeps or shuts down; Cancel (or closing it) stops that."""
 
@@ -590,6 +701,7 @@ class PowerDialog(QDialog):
         self.finished.connect(lambda _code: self.timer.stop())
         self.tick()
         self.timer.start()
+        localize(self)
 
     def tick(self) -> None:
         if self.left <= 0:
@@ -598,5 +710,5 @@ class PowerDialog(QDialog):
             self.app._run_power(self.kind)
             return
         word = "Shutting down" if self.kind == "shutdown" else "Going to sleep"
-        self.label.setText(f"{word} in {self.left} s")
+        self.label.setText(tr(f"{word} in {self.left} s"))
         self.left -= 1

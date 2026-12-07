@@ -11,6 +11,8 @@ from PySide6.QtGui import (QBrush, QColor, QGuiApplication, QIcon, QLinearGradie
                            QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import QAbstractButton, QApplication, QSizePolicy
 
+from ..i18n import collecting, language, tr
+
 # One look on every system: the widgets take these colours through the palette and the style sheet, the queue
 # cards are painted with them directly.
 COLORS = {
@@ -82,6 +84,7 @@ QLineEdit, QPlainTextEdit, QTreeWidget, QListWidget { background: %(surface)s; c
 QLineEdit { padding: 5px 8px; min-height: 20px; }
 QLineEdit:focus, QPlainTextEdit:focus, QTreeWidget:focus, QListWidget:focus { border-color: %(accent)s; }
 QLineEdit#link { padding: 8px 10px; }
+QLineEdit#compact { padding: 2px 8px; }
 QComboBox, QSpinBox { background: %(surface)s; color: %(text)s; border: 1px solid %(border)s; border-radius: 6px;
               padding: 5px 8px; min-height: 20px; }
 QComboBox:hover { background: %(hover)s; }
@@ -176,9 +179,10 @@ def apply_theme(theme: str) -> None:
     app.setStyleSheet(style_sheet(theme))
 
 
-def draw_icon(p: QPainter, size: float, mono: QColor | None = None) -> None:
+def draw_icon(p: QPainter, size: float, mono: QColor | None = None, progress: float | None = None) -> None:
     """The app icon - a rounded square with a download arrow and a tray - on a size x size area. mono: only the
-    arrow and tray in that colour, larger (the menu-bar icon on a Mac)."""
+    arrow and tray in that colour, larger (the menu-bar icon on a Mac). progress (0-100): a bar along the bottom
+    edge, so the Dock / task bar shows how far the downloads are."""
     p.setRenderHint(QPainter.Antialiasing)
     s = size / 1024.0
     k = 1.0 if mono is None else 1.5           # the glyph is drawn around (512, 502)
@@ -191,8 +195,10 @@ def draw_icon(p: QPainter, size: float, mono: QColor | None = None) -> None:
         p.drawRoundedRect(QRectF(44 * s, 44 * s, 936 * s, 936 * s), 224 * s, 224 * s)
     ink = QColor("#ffffff") if mono is None else mono
 
+    lift = 64 if progress is not None and mono is None else 0      # the glyph moves up to make room for the bar
+
     def pt(x: float, y: float) -> QPointF:
-        return QPointF((512 + (x - 512) * k) * s, (502 + (y - 502) * k) * s)
+        return QPointF((512 + (x - 512) * k) * s, (502 - lift + (y - 502) * k) * s)
 
     p.setPen(Qt.NoPen)
     p.setBrush(ink)
@@ -204,22 +210,36 @@ def draw_icon(p: QPainter, size: float, mono: QColor | None = None) -> None:
     for x, y in ((262, 790), (762, 790), (762, 640)):
         tray.lineTo(pt(x, y))
     p.drawPath(tray)
+    if lift:
+        bar = QRectF(150 * s, 818 * s, 724 * s, 112 * s)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(20, 24, 60, 150))
+        p.drawRoundedRect(bar, 56 * s, 56 * s)
+        done = QRectF(bar.left(), bar.top(), bar.width() * max(min(progress, 100.0), 0.0) / 100, bar.height())
+        if done.width() >= 1:
+            p.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(bar, 56 * s, 56 * s)
+            p.setClipPath(clip)
+            p.fillRect(done, QColor("#4ade80"))
+            p.restore()
 
 
-def icon_pixmap(size: int, mono: QColor | None = None, dpr: float = 2.0) -> QPixmap:
+def icon_pixmap(size: int, mono: QColor | None = None, dpr: float = 2.0, progress: float | None = None) -> QPixmap:
     pm = QPixmap(int(size * dpr), int(size * dpr))
     pm.setDevicePixelRatio(dpr)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
-    draw_icon(p, size, mono)
+    draw_icon(p, size, mono, progress)
     p.end()
     return pm
 
 
-def app_icon() -> QIcon:
+def app_icon(progress: float | None = None) -> QIcon:
+    """The icon in all sizes; with progress (0-100) it carries a bar, see draw_icon."""
     icon = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
-        icon.addPixmap(icon_pixmap(size, dpr=1.0))
+        icon.addPixmap(icon_pixmap(size, dpr=1.0, progress=progress))
     return icon
 
 
@@ -330,16 +350,22 @@ class Binder:
     def combo(self, var: Var, combo, values=None):
         """A combo box showing var's text (values: the entries, if they are not filled in yet)."""
         if values is not None:
-            combo.addItems(list(values))
+            for value in values:               # shown in the user's language, kept as the value it stands for
+                combo.addItem(tr(str(value)), str(value))
+
+        def current() -> str:
+            data = combo.currentData()
+            return combo.currentText() if data is None else data
+
         def show() -> None:
-            if combo.currentText() != str(var.get()):
-                i = combo.findText(str(var.get()))
+            if current() != str(var.get()):
+                i = combo.findData(str(var.get()))
                 if i >= 0:
                     combo.setCurrentIndex(i)
                 elif combo.isEditable():
                     combo.setEditText(str(var.get()))
         show()
-        combo.currentTextChanged.connect(lambda text: var.set(text))
+        combo.currentIndexChanged.connect(lambda _i: var.set(current()))
         self._watch(var, show)
         return combo
 
@@ -373,6 +399,35 @@ def segments(buttons: list) -> None:
         button.setProperty("segment", "first" if i == 0 else "last" if i == len(buttons) - 1 else "true")
         button.toggled.connect(lambda _checked: refresh())
     refresh()
+
+
+def localize(root) -> None:
+    """Put the texts of a finished window into the chosen language: titles, labels, buttons, placeholders, tool
+    tips, tabs and column headers. Texts that are not in the table (titles of videos, paths, names) stay."""
+    if language() == "en" and not collecting():
+        return
+    from PySide6.QtWidgets import (QAbstractButton as Button, QGroupBox, QLabel, QLineEdit, QTabBar, QTreeWidget,
+                                   QWidget)
+    for w in [root, *root.findChildren(QWidget)]:
+        if w.isWindow() and w.windowTitle():
+            w.setWindowTitle(tr(w.windowTitle()))
+        if w.toolTip():
+            w.setToolTip(tr(w.toolTip()))
+        if w.accessibleName():
+            w.setAccessibleName(tr(w.accessibleName()))
+        if isinstance(w, (QLabel, Button)) and w.text():
+            w.setText(tr(w.text()))
+        elif isinstance(w, QGroupBox) and w.title():
+            w.setTitle(tr(w.title()))
+        elif isinstance(w, QLineEdit) and w.placeholderText():
+            w.setPlaceholderText(tr(w.placeholderText()))
+        elif isinstance(w, QTabBar):
+            for i in range(w.count()):
+                w.setTabText(i, tr(w.tabText(i)))
+        elif isinstance(w, QTreeWidget):
+            header = w.headerItem()
+            for i in range(w.columnCount()):
+                header.setText(i, tr(header.text(i)))
 
 
 def muted(label):

@@ -179,8 +179,28 @@ if you want the old behaviour (it asks first while downloads are running). *Star
 own mechanism - a registry entry on Windows, a Login Item (launch agent) on a Mac, an autostart entry on Linux - and can
 also be undone there.
 
+### Pick the quality per video
+
+Every waiting download has a small quality button on its card. It shows what you will really get - **1080p**, **4K**,
+**MP3** - and its menu offers only what this video actually has, with the approximate size of each choice. An old
+clip that exists in 480p at most is not offered in 4K. The size also shows next to "Waiting", so you know what is
+coming before you start. Picking something there changes this one download; everything else follows the Video / Audio
+and quality setting at the top.
+
+### Subscribe to channels and playlists
+
+**Tools → Subscriptions …**: paste the link of a channel or playlist and click **Subscribe**. From then on its new
+videos are added to the queue and downloaded by themselves - in the format that was selected when you subscribed.
+What is there already is not downloaded; only what appears later. The app looks when it starts and every few hours
+while it runs (it keeps running in the background, see below).
+
 ### More
 
+- **Search and sort:** with more than one download a search field appears above the list (**Ctrl+F** / **⌘F**);
+  **Queue → Sort by** orders the list by title, channel, length, size or status - downloads start from the top.
+- **Drag the file out:** drag a finished card into a folder, a chat or an editor to use the file right away.
+- **Progress at a glance:** while downloads run, the icon in the Dock or task bar carries a progress bar.
+- **In your language:** English or German - follows your computer, or choose under **Settings … → General → Language**.
 - **Drag and drop:** drag a link, some text with links, or a `.txt` list / internet shortcut onto the window.
 - **Plays everywhere:** by default videos are saved as MP4 (H.264 + AAC when the website offers them), so they
   open on phones, TVs and in QuickTime. Turn it off in the settings if you prefer the original format.
@@ -443,6 +463,11 @@ yt-dlp arguments and output parsing, queue and history files, the browser extens
 main window and what happens in it), `queue.py` (the painted download cards), `dialogs.py`, `theme.py` (colours,
 light/dark, icon).
 
+Texts are written in English in the code. `simple_ytdlp/i18n.py` puts them into the chosen language: finished windows
+are translated as a whole (`theme.localize`), texts with changing parts are templates (`tr("{n} links", n=3)`) or
+matched by the patterns in `simple_ytdlp/lang_de.py`, the German table. A test checks that every text the windows
+are built from is in that table.
+
 - `tests/test_core.py` - the parts without a window (argument building, parsers, resume helpers, queue storage, ...).
 - `tests/test_gui.py` - the real window, driven with a fake yt-dlp (`tests/fake_ytdlp.py`): the list,
   selection and keys, menus, pause/resume, automatic retries, options, persistence.
@@ -510,6 +535,19 @@ The program knows which kind it is (`install_kind()` in `simple_ytdlp/core.py`) 
 the installer replaces files it runs `simple-ytdlp.exe --quit`, which asks a running copy to pause its downloads and
 quit. The workflow tries all of it on the build machine: every packaged program has to start, and the Windows setup
 has to install, update a running program and uninstall again.
+
+### Package managers (winget, Homebrew)
+
+Every release has `simple-ytdlp-package-manifests.zip` attached: the winget manifest and a Homebrew cask for that
+version, with the right checksums (`packaging/make_manifests.py` writes them). Publishing them is a manual step,
+because both live in other repositories:
+
+- **winget:** copy the folder `winget/manifests/…` from the zip into a fork of
+  [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) and open a pull request (or let
+  `wingetcreate update WhisperScript.simple-ytdlp` do it). After it is merged: `winget install WhisperScript.simple-ytdlp`.
+- **Homebrew:** put `homebrew/Casks/simple-ytdlp.rb` into a tap, a repository named `homebrew-tap` under your
+  account. Then: `brew install --cask --no-quarantine WhisperScript/tap/simple-ytdlp`. (The official cask
+  repository only takes signed apps.)
 
 ### Publishing a release
 

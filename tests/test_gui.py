@@ -845,6 +845,425 @@ class QueueExtras(GuiCase):
         app.after_var.set("none")
 
 
+class SearchSortDragAndIcon(GuiCase):
+    def fill(self):
+        for n, (title, channel, secs, status) in enumerate((("Zebra documentary", "Nature", 3000, "queued"),
+                                                            ("Alpine hike", "Outdoor", 600, "done"),
+                                                            ("Mountain bike trails", "Outdoor", 1200, "failed"),
+                                                            ("Bread baking", "Kitchen", 300, "queued"))):
+            it = mk(n, status, title)
+            it.uploader, it.duration = channel, secs
+            app.items.append(it)
+        app._items_changed()
+        pump(50)
+        return list(app.items)
+
+    def titles(self):
+        return [it.title.split()[0] for it in app.view.rows]
+
+    def test_the_search_narrows_the_list_and_selection_stays_inside_it(self):
+        items = self.fill()
+        self.assertTrue(shown(app.queue_search))
+        QTest.keyClicks(app.queue_search, "outdoor")
+        pump(30)
+        self.assertEqual(self.titles(), ["Alpine", "Mountain"])
+        self.assertEqual(app.view.model().rowCount(), 2)
+        self.assertEqual(len(app.items), 4, "nothing is removed")
+        app.select_all()
+        self.assertEqual(app.selected, {items[1].id, items[2].id})
+        app.clear_selection()
+        app.key_move(2)
+        self.assertEqual(app.selected, {items[2].id}, "End goes to the last one shown")
+        app.queue_filter.set("no such thing")
+        pump(30)
+        self.assertEqual((self.titles(), app.queue_pages.currentWidget()), ([], app.view))
+        self.assertTrue(shown(app.queue_search), "the way back must stay visible")
+        app.queue_filter.set("")
+        self.assertEqual(len(app.view.rows), 4)
+        app.view.touch(items[0])                               # must not trip over rows that are hidden
+        app.queue_filter.set("bread")
+        app.view.touch(items[0])
+        app.view.scroll_to(items[0])
+        app.queue_filter.set("")
+
+    def test_the_search_field_only_shows_when_there_is_something_to_search(self):
+        self.assertFalse(shown(app.queue_search))
+        self.fill()
+        self.assertTrue(shown(app.queue_search))
+        app.select_tab(1)
+        self.assertFalse(shown(app.queue_search), "it belongs to the queue")
+        app.menu_actions["Search …"].trigger()
+        self.assertEqual(app.tabbar.currentIndex(), 0)
+        self.assertTrue(shown(app.queue_search))
+
+    def test_sorting_reorders_the_real_list(self):
+        self.fill()
+        app.menu_actions["Title"].trigger()
+        self.assertEqual(self.titles(), ["Alpine", "Bread", "Mountain", "Zebra"])
+        self.assertEqual([it.title.split()[0] for it in app.items], self.titles(), "downloads start from the top")
+        app.sort_queue("Title")
+        self.assertEqual(self.titles(), ["Zebra", "Mountain", "Bread", "Alpine"], "again: the other way round")
+        app.sort_queue("Length")
+        self.assertEqual(self.titles(), ["Bread", "Alpine", "Mountain", "Zebra"])
+        app.sort_queue("Status")
+        self.assertEqual([it.status for it in app.items], ["queued", "queued", "failed", "done"])
+        app.sort_queue("Channel")
+        self.assertEqual(self.titles(), ["Bread", "Zebra", "Alpine", "Mountain"])
+        self.assertIn("Sort by", app.menu_titles()["Queue"])
+
+    def test_finished_files_can_be_dragged_out_of_the_window(self):
+        items = self.fill()
+        done, waiting = items[1], items[0]
+        done.path = str(self.out / "alpine.mp4")
+        self.assertEqual(app.drag_files(done), [], "the file is gone: nothing to drag")
+        (self.out / "alpine.mp4").write_bytes(b"x")
+        other = mk(9, "done", "Second file")
+        other.path = str(self.out / "second.mp4")
+        (self.out / "second.mp4").write_bytes(b"y")
+        app.items.append(other)
+        app._items_changed()
+        self.assertEqual(app.drag_files(done), [done.path])
+        self.assertEqual(app.drag_files(waiting), [])
+        app.selected = {done.id, other.id, waiting.id}
+        self.assertEqual(app.drag_files(done), [done.path, other.path], "the selection comes along")
+        app.selected = set()
+        started = []
+        with mock.patch.object(queue.QDrag, "exec", lambda drag, *a: started.append(drag.mimeData().urls()) or Qt.CopyAction):
+            self.assertFalse(app.view.start_drag(waiting))
+            lay = card(done)
+            spot = lay["at"].topLeft() + lay["title"].center()
+            port = app.view.viewport()
+            QTest.mousePress(port, Qt.LeftButton, Qt.NoModifier, spot)
+            self.assertEqual(started, [], "a press alone is a click")
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QMouseEvent
+            there = QPointF(spot + QPoint(40, 30))
+            move = QMouseEvent(QMouseEvent.MouseMove, there, port.mapToGlobal(there), Qt.NoButton, Qt.LeftButton,
+                               Qt.NoModifier)
+            qt.sendEvent(port, move)
+            QTest.mouseRelease(port, Qt.LeftButton, Qt.NoModifier, there.toPoint())
+        self.assertEqual(len(started), 1)
+        self.assertEqual([u.toLocalFile() for u in started[0]], [done.path])
+
+    def test_the_icon_carries_the_progress_while_downloads_run(self):
+        plain = theme.icon_pixmap(64, dpr=1.0).toImage()
+        half = theme.icon_pixmap(64, dpr=1.0, progress=50).toImage()
+        self.assertEqual(half.pixelColor(16, 54).name(), "#4ade80", "the done part of the bar")
+        self.assertNotEqual(half.pixelColor(48, 54).name(), "#4ade80")
+        self.assertNotEqual(plain.pixelColor(16, 54).name(), "#4ade80")
+        a, b = mk(1, "done"), mk(2, "downloading")
+        b.pct = 50
+        app.items.extend([a, b])
+        app.batch_ids, app.running = {a.id, b.id}, True
+        with mock.patch.object(theme, "app_icon", wraps=theme.app_icon) as drawn:
+            app._items_changed()
+            self.assertEqual((app.icon_percent, drawn.call_args.args), (75, (75,)))
+            b.pct = 50.4
+            app._update_title()
+            self.assertEqual(drawn.call_count, 1, "no new icon for a change nobody can see")
+            app.running = False
+            app._update_title()
+            self.assertEqual((app.icon_percent, drawn.call_args.args), (None, (None,)))
+        shown_icon = app.windowIcon().pixmap(64, 64).toImage()
+        self.assertNotEqual(shown_icon.pixelColor(16, 54).name(), "#4ade80", "the plain icon is back")
+
+
+class Subscriptions(GuiCase):
+    """New videos of subscribed channels and playlists are queued and downloaded by themselves."""
+
+    def setUp(self):
+        super().setUp()
+        app.subscriptions.clear()
+        app._subs_checking = False
+        self.channel = {"title": "Nature Channel", "is_playlist": True,
+                        "entries": [{"url": U(f"old{i}"), "title": f"Old video {i}"} for i in range(3)]}
+        self.asked = []
+
+        def fetch(url, **kw):
+            self.asked.append((url, kw.get("newest")))
+            return self.channel if "channel" in url or "list=" in url else {"title": "One video", "is_playlist": False}
+
+        patch = mock.patch.object(mod, "fetch_info", fetch)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(app.subscriptions.clear)
+        self.addCleanup(mod.save_subscriptions, [])
+
+    def subscribe(self, url="https://www.youtube.com/@naturechannel"):
+        result = []
+        app.subscribe(url, done=result.append)
+        self.assertTrue(wait(lambda: result, 10))
+        return result[0]
+
+    def test_subscribing_remembers_what_is_there_and_downloads_only_what_comes_later(self):
+        self.assertTrue(self.subscribe())
+        sub = app.subscriptions[0]
+        self.assertEqual(sub["url"], "https://www.youtube.com/@naturechannel/videos", "a channel's list of videos")
+        self.assertEqual((sub["title"], sub["mode"], len(sub["seen"])), ("Nature Channel", "video", 3))
+        self.assertEqual(self.asked[-1][1], mod.SUBSCRIPTION_NEWEST, "only the newest entries are looked at")
+        self.assertEqual(mod.load_subscriptions()[0]["title"], "Nature Channel")
+        self.assertEqual(app.items, [], "what is there already is not downloaded")
+        app.check_subscriptions(manual=True)
+        self.assertTrue(wait(lambda: not app._subs_checking, 10))
+        self.assertEqual(app.items, [])
+        self.assertEqual(app.toast_lbl.text(), "No new videos")
+
+        self.channel["entries"] = [{"url": U("new2"), "title": "Newest"}, {"url": U("new1"), "title": "Newer"},
+                                   *self.channel["entries"]]
+        with mock.patch.object(app, "start_all") as start:
+            app.check_subscriptions(manual=True)
+            self.assertTrue(wait(lambda: len(app.items) == 2, 10))
+            start.assert_called_once()
+        self.assertEqual([it.url for it in app.items], [U("new1"), U("new2")], "in the order they came out")
+        pump(30)
+        self.assertIn("2 new video(s), 2 added", self.log_text())
+        app._drop(list(app.items))
+        app.check_subscriptions(manual=True)
+        self.assertTrue(wait(lambda: not app._subs_checking, 10))
+        self.assertEqual(app.items, [], "seen once, never queued again")
+
+    def test_checks_happen_only_when_they_are_due(self):
+        self.subscribe()
+        before = len(self.asked)
+        app.check_subscriptions()
+        pump(200)
+        self.assertEqual(len(self.asked), before, "it was looked at a moment ago")
+        app.subscriptions[0]["checked"] = time.time() - mod.SUBSCRIPTION_INTERVAL - 5
+        app.check_subscriptions()
+        self.assertTrue(wait(lambda: len(self.asked) == before + 1 and not app._subs_checking, 10))
+        self.assertGreater(app.subscriptions[0]["checked"], time.time() - 60)
+
+    def test_a_single_video_or_the_same_channel_twice_is_refused(self):
+        self.assertFalse(self.subscribe(U("single")))
+        self.assertIn("not a channel or playlist", app.toast_lbl.text())
+        self.assertTrue(self.subscribe())
+        self.assertFalse(self.subscribe("https://youtube.com/@naturechannel/"))
+        self.assertIn("already", app.toast_lbl.text())
+        self.assertEqual(len(app.subscriptions), 1)
+
+    def test_the_format_chosen_when_subscribing_is_used_for_new_videos(self):
+        app.kind_var.set("audio")
+        self.subscribe("https://x.test/playlist?list=PLsongs")
+        app.kind_var.set("video")
+        self.channel["entries"].insert(0, {"url": U("song9"), "title": "New song"})
+        with mock.patch.object(app, "start_all"):
+            app.check_subscriptions(manual=True)
+            self.assertTrue(wait(lambda: len(app.items) == 1, 10))
+        self.assertEqual(app.items[0].wanted_mode, "mp3")
+
+    def test_a_channel_that_cannot_be_read_is_tried_again_later_and_the_window_lists_them(self):
+        self.subscribe()
+        self.channel = None
+        app.subscriptions[0]["checked"] = 0
+        app.check_subscriptions()
+        self.assertTrue(wait(lambda: not app._subs_checking and app.subscriptions[0]["checked"] > 0, 10))
+        pump(30)
+        self.assertIn("could not be checked", self.log_text())
+        app.open_subscriptions()
+        first = app.subs_win
+        self.addCleanup(first.close)
+        app.open_subscriptions()
+        self.assertIs(app.subs_win, first)
+        self.assertEqual([r[:2] for r in first.rows()], [["Nature Channel", "Video · Best quality"]])
+        first.tree.topLevelItem(0).setSelected(True)
+        first.remove()
+        self.assertEqual((first.rows(), app.subscriptions, mod.load_subscriptions()), ([], [], []))
+        self.assertIn("Subscriptions …", app.menu_titles()["Tools"])
+
+
+class InGerman(GuiCase):
+    def test_a_window_started_in_german_speaks_german_and_still_works(self):
+        import importlib
+        i18n = importlib.import_module("simple_ytdlp.i18n")
+        settings = dict(mod.load_settings())
+        self.addCleanup(mod.save_settings, settings)
+        self.addCleanup(i18n.set_language, "en")
+        mod.save_settings({"language": "de", "bridge": False})
+        german = win.App(tray=False)
+        self.addCleanup(gs.close_app, german)
+        german.resize(920, 760)
+        pump(50)
+        self.assertEqual(list(german.menu_titles()), ["Datei", "Warteschlange", "Ansicht", "Extras", "Hilfe"])
+        self.assertEqual(german.add_btn.text(), "Hinzufügen")
+        self.assertEqual(german.url_entry.placeholderText(), "Link zu einem Video oder einer Playlist hier einfügen")
+        self.assertEqual(german.empty_title.text(), "Füge einen Link ein, um loszulegen")
+        self.assertEqual([german.tabbar.tabText(i) for i in range(3)], ["Warteschlange", "Verlauf", "Protokoll"])
+        self.assertEqual(german.hist.headerItem().text(0), "Titel")
+        combo = german.quality_combo
+        self.assertEqual(combo.itemText(0), "Beste Qualität")
+        combo.setCurrentIndex(3)
+        self.assertEqual((combo.currentText(), german.mode_key()), ("Bis 1080p", "video1080"),
+                         "shown in German, understood as before")
+        german.kind_buttons["audio"].click()
+        self.assertEqual((german.mode_key(), german.also_combo.currentText(), german.also_var.get()),
+                         ("mp3", "Nein", "None"))
+        german.kind_buttons["video"].click()
+        item = mk(1, "paused")
+        item.pct = 40
+        german.items.extend([item, mk(2), mk(3)])
+        german._items_changed()
+        self.assertEqual(german.view.card(item)["full"]["status"], "Pausiert bei 40 %")
+        self.assertEqual(german.view.card(item)["primary_text"], "Fortsetzen")
+        self.assertEqual(german.start_btn.text(), "Alle fortsetzen (3)")
+        self.assertEqual(german.tabbar.tabText(0), "Warteschlange (3)")
+        self.assertIn("1 pausiert", german.summary.text())
+        self.assertIn("Entfernen", labels(german.build_card_menu(item)))
+        german.copy_links(german.items)
+        self.assertEqual(german.toast_lbl.text(), "3 Links kopiert")
+        german.set_notice("update", "A new version of simple-ytdlp is available: v9.9", actions=[("Update now", print)])
+        self.assertEqual(german.notice_shown(), {"key": "update", "actions": ["Jetzt aktualisieren"],
+                                                 "text": "Eine neue Version von simple-ytdlp ist verfügbar: v9.9"})
+        dialog = dialogs.SettingsDialog(german)
+        self.addCleanup(dialog.close)
+        texts = dialog.texts()
+        for wanted in ("Mit dem Computer starten", "Sprache", "Allgemein", "Anmeldung und Netzwerk", "Schließen"):
+            self.assertIn(wanted, texts)
+        self.assertEqual(dialog.windowTitle(), "Einstellungen")
+        german_words = set(i18n._table.values())               # ('Profile' is English and German)
+        leftovers = [t for t in texts if t in i18n._table and i18n._table[t] != t and t not in german_words]
+        self.assertEqual(leftovers, [], "English texts that have a translation but were not translated")
+        german.items.clear()
+
+    def test_the_language_is_chosen_in_the_settings_and_kept(self):
+        dialog = dialogs.SettingsDialog(app)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        combo = next(w for w in dialog.findChildren(win.QComboBox) if w.accessibleName() == "Language")
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())], ["Same as the computer", "English", "Deutsch"])
+        self.addCleanup(lambda: (app.language_var.set("en"), mod.save_settings({"language": "en"})))
+        combo.setCurrentIndex(2)
+        self.assertEqual((app.language_var.get(), mod.load_settings()["language"]), ("de", "de"))
+        self.assertIn("next time you start", app.toast_lbl.text())
+        self.assertEqual(app.add_btn.text(), "Add", "the running window stays as it is")
+
+
+class QualityOnTheCard(GuiCase):
+    """A waiting card has a button for the quality; it offers what this video really has."""
+
+    def menu(self, item):
+        menu = app.build_quality_menu(item)
+        return menu, labels(menu), next((a.text() for a in menu.actions() if a.isChecked()), None)
+
+    def test_only_the_resolutions_the_video_has_are_offered_with_their_sizes(self):
+        it = add(U("sd480_old"))
+        self.assertEqual((it.heights, it.sizes["480"], it.sizes["audio"]), ([480, 360], 23_000_000, 3_000_000))
+        lay = card(it)
+        self.assertEqual(lay["quality_text"], "480p", "the window says 'best quality' - for this video that is 480p")
+        self.assertEqual(lay["full"]["status"], "Waiting  ·  about 21.9 MiB")
+        self.assertLess(lay["title"].right(), lay["quality"].left(), "the text makes room for the button")
+        menu, entries, ticked = self.menu(it)
+        self.assertEqual(entries[:2], ["Best available (480p)  ·  ~21.9 MiB", "360p  ·  ~13.4 MiB"])
+        self.assertEqual(entries[2:], ["Audio only  ·  MP3  ·  ~2.9 MiB", "Audio only  ·  M4A (AAC)  ·  ~2.9 MiB",
+                                       "Audio only  ·  Opus  ·  ~2.9 MiB"])
+        self.assertEqual(ticked, entries[0])
+        self.assertFalse(any("1080" in e or "4K" in e for e in entries), "nothing the video does not have")
+
+    def test_a_video_with_many_resolutions(self):
+        it = add(U("hd"))
+        _menu, entries, ticked = self.menu(it)
+        self.assertEqual([e.split("  ·  ")[0] for e in entries[:4]], ["Best available (4K)", "1080p", "720p", "360p"])
+        self.assertIn("~99.2 MiB", entries[1], "the better of the two 1080p formats plus the sound")
+        self.assertEqual(card(it)["quality_text"], "4K")
+        self.assertEqual(ticked, entries[0])
+
+    def test_picking_a_quality_changes_this_download_only(self):
+        a, b = add(U("pickA")), add(U("pickB"))
+        menu, entries, _ = self.menu(a)
+        next(x for x in menu.actions() if x.text().startswith("720p")).trigger()
+        self.assertEqual((a.overrides.get("mode"), a.wanted_mode, b.wanted_mode), ("video720", "video720", "video"))
+        self.assertEqual(card(a)["quality_text"], "720p")
+        self.assertTrue(self.menu(a)[2].startswith("720p"))
+        self.assertIn("⚙", card(a)["full"]["meta"])
+        (WORK / "args.log").unlink(missing_ok=True)
+        app.start_item(a)
+        self.assertTrue(wait(lambda: a.status == "done", 30), a.status)
+        sent = [c for c in calls() if "-o" in c and a.url in c][0]
+        self.assertEqual(sent[sent.index("-f") + 1], "bv*[height<=720]+ba/b[height<=720]/b")
+        self.assertEqual(a.mode, "video720")
+        self.assertIsNone(card(a)["quality"], "a finished download has nothing to choose any more")
+        app.set_item_mode(b, "video")
+        self.assertNotIn("mode", b.overrides, "back to what the window is set to: nothing special about it")
+
+    def test_audio_only_from_the_card(self):
+        it = add(U("toAudio"))
+        app.set_item_mode(it, "mp3")
+        self.assertEqual((card(it)["quality_text"], core_status(it)), ("MP3", "Waiting  ·  about 3.8 MiB"))
+        app.start_item(it)
+        self.assertTrue(wait(lambda: it.status == "done", 30), it.status)
+        self.assertTrue(it.path.endswith(".mp3"))
+
+    def test_the_window_setting_shows_as_what_it_comes_down_to(self):
+        app.quality_var.set(mod.quality_label("video1440"))
+        app.sync_mode_options()
+        it = add(U("capped"))
+        self.assertEqual(card(it)["quality_text"], "1080p", "up to 1440p of a video that has 4K and 1080p")
+        self.assertTrue(self.menu(it)[2].startswith("1080p"))
+
+    def test_the_same_video_twice_in_one_quality_is_refused(self):
+        a = add(U("twice"))
+        app.kind_var.set("audio")
+        b = add(U("twice"))
+        self.assertEqual(len(app.items), 2)
+        self.assertFalse(app.set_item_mode(b, "video"))
+        self.assertIn("already in the list", app.toast_lbl.text())
+        self.assertEqual(b.wanted_mode, "mp3")
+        self.assertTrue(app.set_item_mode(a, "video1080"))
+        self.assertEqual(a.overrides["mode"], "video1080")
+
+    def test_changing_the_quality_throws_away_the_old_partial_download(self):
+        it = add(U("slow_requality"))
+        app.start_item(it)
+        self.assertTrue(wait(lambda: it.status == "downloading" and it.pct >= 20, 15))
+        app.cancel_item(it)
+        self.assertTrue(wait(lambda: it.status == "cancelled", 15))
+        self.assertGreater(mod.partial_size(it.dests), 0)
+        dests = list(it.dests)
+        app.set_item_mode(it, "video720")
+        self.assertEqual((mod.partial_size(dests), it.dests, it.pct), (0, [], 0.0))
+        self.assertIn("deleted", app.toast_lbl.text())
+
+    def test_unknown_formats_offer_the_usual_list_and_running_cards_no_button(self):
+        it = add(U("noformats_x"))
+        self.assertEqual((it.heights, card(it)["quality_text"], card(it)["full"]["status"]), ([], "Best", "Waiting"))
+        self.assertEqual(self.menu(it)[1][:3], ["Best quality", "Up to 4K", "Up to 1440p"])
+        for status in ("downloading", "paused", "done", "fetching"):
+            other = mk(9, status)
+            self.assertIsNone(queue.card_layout(other, 800, app.view.fonts)["quality"], status)
+        live = mk(8)
+        live.live = True
+        self.assertIsNone(queue.card_layout(live, 800, app.view.fonts)["quality"])
+
+    def test_clicking_the_button_opens_the_menu_below_it(self):
+        it = add(U("click"))
+        lay = card(it)
+        spot = lay["at"].topLeft() + lay["quality"].center()
+        with mock.patch.object(app, "quality_menu") as menu, mock.patch.object(app, "card_primary") as primary:
+            QTest.mouseClick(app.view.viewport(), Qt.LeftButton, Qt.NoModifier, spot)
+        menu.assert_called_once()
+        self.assertIs(menu.call_args.args[0], it)
+        primary.assert_not_called()
+        self.assertFalse(app.selected, "the button does not select the card")
+
+    def test_the_heights_survive_a_restart_and_the_options_window_keeps_an_unusual_height(self):
+        it = add(U("keep"))
+        app.set_item_mode(it, "video360")
+        app._save_queue()
+        app._drop(list(app.items))
+        app._restore_queue()
+        back = app.items[0]
+        self.assertEqual((back.heights, back.wanted_mode, card(back)["quality_text"]), ([2160, 1080, 720, 360], "video360", "360p"))
+        dialog = dialogs.ItemDialog(app, back)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.mode_var.get(), "Video · Up to 360p")
+        dialog.apply()
+        self.assertEqual(back.overrides.get("mode"), "video360")
+        app.clear_notice("restore")
+
+
+def core_status(item):
+    return mod.status_text(item)
+
+
 class DropAndItemOptions(GuiCase):
     def test_dropping_links_adds_them_and_dropping_nothing_says_so(self):
         app.on_drop("https://x.test/watch?v=dropped1 https://x.test/watch?v=dropped2")
@@ -1980,3 +2399,16 @@ class AboutAndIcons(GuiCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def tearDownModule_texts():
+    if os.environ.get("SIMPLE_YTDLP_COLLECT_TEXTS"):
+        gs.dump_texts(os.environ["SIMPLE_YTDLP_COLLECT_TEXTS"])
+
+
+_plain_teardown = tearDownModule
+
+
+def tearDownModule():                          # noqa: F811 - wraps the one above
+    tearDownModule_texts()
+    _plain_teardown()
