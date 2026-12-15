@@ -114,6 +114,33 @@ Paste a playlist link and a list opens first. Untick the videos you don't want, 
   </picture>
 </p>
 
+### Playlists and subscriptions stay together
+
+The videos of a playlist - and the new videos of a subscription - arrive as a **group**: one header with the name,
+the progress of the whole group and its remaining size. Click the header to fold the group into a single line; its
+button downloads, pauses or resumes all of it, and the **⋯** menu changes the quality for all, clears what is
+finished or removes the group. A playlist of a hundred songs no longer buries everything else in the list.
+
+Groups are also filed together: their downloads go into a folder named after the playlist or channel inside your
+download folder. Switch that off for one group in its menu, or for all new ones under **Settings … → Downloads**.
+
+**A place of your own choice.** Everything normally goes to the folder at the bottom left ("Save to"). You can
+send things elsewhere:
+
+- one **group**: its **⋯** menu → **Choose folder …**
+- a **subscription**, for all videos to come: **Tools → Subscriptions …**, select it, **Choose folder …**
+  (music subscriptions into your music folder, the rest where it always goes)
+- a **single download**: **⋯ → Options … → Save to**
+
+The most specific choice wins: the download's own folder, then its group's, then the standard folder.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/groups-dark.png">
+    <img src="docs/img/groups-light.png" alt="A playlist as a group with its header, and a folded subscription below it" width="800">
+  </picture>
+</p>
+
 ### Pause and continue - nothing is lost
 
 Press **Pause** and what has been downloaded stays on your disk; **Resume** carries on at exactly that spot, so

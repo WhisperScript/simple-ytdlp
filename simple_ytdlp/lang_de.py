@@ -79,6 +79,23 @@ TEXTS = {
     "active": "aktiv", "downloading": "laden", "paused": "pausiert", "queued": "warten", "waiting": "warten",
     "done": "fertig", "failed": "fehlgeschlagen",
 
+    # groups
+    "Playlist": "Playlist", "Subscription": "Abo", "{done} of {total} done": "{done} von {total} fertig",
+    "{total} videos": "{total} Videos", "about {size} to go": "noch ca. {size}",
+    "Quality for all": "Qualität für alle", "Save in its own folder": "In eigenem Ordner speichern",
+    "Fold": "Einklappen", "Unfold": "Ausklappen", "Remove the whole group": "Ganze Gruppe entfernen",
+    "Quality changed for {n} downloads": "Qualität für {n} Downloads geändert", "Nothing to change": "Nichts zu ändern",
+    "Folder per playlist and subscription": "Ordner pro Playlist und Abo",
+    "Videos added as a playlist or by a subscription are saved in a folder named after it.":
+        "Videos, die als Playlist oder über ein Abo dazukommen, landen in einem Ordner mit deren Namen.",
+
+    # folders for single downloads, groups and subscriptions
+    "Choose folder …": "Ordner wählen …", "Use the standard folder": "Standardordner verwenden",
+    "Standard folder": "Standardordner", "Standard": "Standard", "Saved in": "Gespeichert in", "folder": "Ordner",
+    "Folder": "Ordner", "Select a subscription first": "Wähle zuerst ein Abo aus",
+    "Where the new videos of the selected subscriptions are saved":
+        "Wohin die neuen Videos der ausgewählten Abos gespeichert werden",
+
     # card menu
     "Options …": "Optionen …", "Download now": "Jetzt laden", "Cancel": "Abbrechen",
     "Retry (continues where it stopped)": "Wiederholen (setzt an der Stelle fort)",

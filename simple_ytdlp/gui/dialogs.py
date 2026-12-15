@@ -142,6 +142,19 @@ class ItemDialog(QDialog):
         line.addWidget(reset)
         form.addRow("Exact format", line)
 
+        self.out_dir = o.get("out", "")         # a folder for this download alone ('' = where it would go anyway)
+        place = QHBoxLayout()
+        self.out_lbl = muted(QLabel())
+        place.addWidget(self.out_lbl, 1)
+        choose = QPushButton("Choose …")
+        choose.clicked.connect(self.choose_folder)
+        standard = QPushButton("Reset")
+        standard.clicked.connect(lambda: self.set_folder(""))
+        place.addWidget(choose)
+        place.addWidget(standard)
+        form.addRow("Save to", place)
+        self.set_folder(self.out_dir)
+
         self.picker = QWidget()                 # the format list, shown on demand
         pick = QVBoxLayout(self.picker)
         pick.setContentsMargins(0, 0, 0, 0)
@@ -208,6 +221,17 @@ class ItemDialog(QDialog):
 
     def _show_format(self) -> None:
         self.format_lbl.setText(self.picked_format or tr("Automatic"))
+
+    def choose_folder(self) -> None:
+        path = self.app.pick_folder(self.out_dir or self.app.out_var.get())
+        if path:
+            self.set_folder(path)
+
+    def set_folder(self, path: str) -> None:
+        self.out_dir = path
+        usual = core.target_dir(self.app.out_var.get() or core.DEFAULT_OUT, core.Item(self.item.url),
+                                self.app.groups.get(self.item.group))
+        self.out_lbl.setText(core.tilde_path(path, 44) if path else tr("Standard") + f" ({core.tilde_path(usual, 36)})")
 
     def reset_format(self) -> None:
         self.picked_format = ""
@@ -283,6 +307,8 @@ class ItemDialog(QDialog):
             result["subs"] = self.subs_choice.get() == "Yes"
         if "name" in self.item.overrides:                              # set by the program, not in this window
             result["name"] = self.item.overrides["name"]
+        if self.out_dir:
+            result["out"] = self.out_dir
         self.item.overrides = result
         if all_waiting:
             for other in self.app.items:
@@ -434,6 +460,8 @@ class SettingsDialog(QDialog):
         self.switch("Single video only (no playlist)", app.single_var,
                     "A link to a video inside a playlist downloads just that video.")
         self.switch("Folder per channel", app.uploader_var)
+        self.switch("Folder per playlist and subscription", app.group_folder_var,
+                    "Videos added as a playlist or by a subscription are saved in a folder named after it.")
         self.rule()
         spin = QSpinBox()
         spin.setRange(1, 4)
@@ -597,7 +625,7 @@ class SubscriptionsDialog(QDialog):
         super().__init__(app)
         self.app = app
         self.setWindowTitle("Subscriptions")
-        self.resize(640, 420)
+        self.resize(760, 420)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 14)
         box.addWidget(heading("Subscriptions"))
@@ -619,23 +647,31 @@ class SubscriptionsDialog(QDialog):
         box.addLayout(add)
         self.tree = QTreeWidget()
         self.tree.setAccessibleName("Subscriptions")
-        self.tree.setHeaderLabels(["Channel or playlist", "Downloads as", "Last checked"])
+        self.tree.setHeaderLabels(["Channel or playlist", "Downloads as", "Folder", "Last checked"])
         self.tree.setRootIsDecorated(False)
         self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         header = self.tree.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, header.ResizeMode.Stretch)
-        self.tree.setColumnWidth(1, 170)
-        self.tree.setColumnWidth(2, 130)
+        self.tree.setColumnWidth(1, 150)
+        self.tree.setColumnWidth(2, 170)
+        self.tree.setColumnWidth(3, 120)
         box.addWidget(self.tree, 1)
         row = QHBoxLayout()
         self.check_btn = QPushButton("Check now")
         self.check_btn.clicked.connect(lambda: app.check_subscriptions(manual=True))
         remove = QPushButton("Remove")
         remove.clicked.connect(self.remove)
+        folder = QPushButton("Choose folder …")
+        folder.setToolTip("Where the new videos of the selected subscriptions are saved")
+        folder.clicked.connect(self.choose_folder)
+        standard = QPushButton("Standard folder")
+        standard.clicked.connect(lambda: self.set_folder(""))
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         row.addWidget(self.check_btn)
+        row.addWidget(folder)
+        row.addWidget(standard)
         row.addWidget(remove)
         row.addStretch(1)
         row.addWidget(close)
@@ -647,13 +683,36 @@ class SubscriptionsDialog(QDialog):
         self.tree.clear()
         for sub in self.app.subscriptions:
             row = QTreeWidgetItem([sub.get("title") or sub["url"], core.mode_label(sub.get("mode", "")),
+                                   core.tilde_path(sub["out"], 30) if sub.get("out") else tr("Standard"),
                                    core.humanize_when(sub.get("checked", 0))])
+            row.setToolTip(2, sub.get("out") or "")
             row.setToolTip(0, sub["url"])
             row.setData(0, Qt.UserRole, sub["url"])
             self.tree.addTopLevelItem(row)
 
     def rows(self) -> list[list[str]]:
-        return [[self.tree.topLevelItem(i).text(c) for c in range(3)] for i in range(self.tree.topLevelItemCount())]
+        return [[self.tree.topLevelItem(i).text(c) for c in range(4)] for i in range(self.tree.topLevelItemCount())]
+
+    def selected_urls(self) -> set:
+        return {row.data(0, Qt.UserRole) for row in self.tree.selectedItems()}
+
+    def choose_folder(self) -> None:
+        urls = self.selected_urls()
+        if not urls:
+            self.app.toast("Select a subscription first")
+            return
+        current = next((s.get("out") for s in self.app.subscriptions if s["url"] in urls and s.get("out")), "")
+        path = self.app.pick_folder(current or self.app.out_var.get())
+        if path:
+            self.set_folder(path)
+
+    def set_folder(self, path: str) -> None:
+        urls = self.selected_urls()
+        if not urls:
+            self.app.toast("Select a subscription first")
+            return
+        self.app.set_subscription_folder(urls, path)
+        self.refresh()
 
     def subscribe(self) -> None:
         url = self.link.text().strip()

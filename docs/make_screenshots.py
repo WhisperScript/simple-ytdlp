@@ -430,6 +430,40 @@ class Shots:
         save(n.result(), "playlist", self.theme)
         d.close()
 
+    def groups(self):
+        """A playlist and a subscription as groups, one of them folded."""
+        app = self.app
+        self.clear()
+        self.card("yoga", "queued")
+        mix = app.new_group("p:mix", "Evening piano - the whole album", "playlist")
+        news = app.new_group("s:alps", "Alpine Trails", "subscription")
+        for n, (status, extra) in enumerate((("done", {"pct": 100, "size": "38.2 MiB"}),
+                                             ("downloading", {"pct": 47, "size": "41.00MiB", "speed": "5.10MiB/s",
+                                                              "eta": "00:04"}),
+                                             ("queued", {}))):
+            item = self.card("piano", status, group=mix, **extra)
+            item.title, item.duration = ("Opening", "Nocturne in the rain", "Last light")[n], (212, 305, 268)[n]
+        for n in range(6):
+            item = self.card("alps", "queued", group=news)
+            item.title = f"Day {n + 1}"
+        app.groups[news].collapsed = True
+        self.show()
+        shot = self.grab()
+        top = self.rect(app.tabbar)[1] - 2
+        bottom = self.part_rect(app.groups[news], "card")[3] + 10
+        out, (dx, dy) = canvas(framed(crop(shot, (0, top, WINDOW[0], bottom)), self.theme), self.theme,
+                               right=300, bottom=64)
+
+        def at(r):
+            return r[0] + dx + 1, r[1] - top + dy + 1, r[2] + dx + 1, r[3] - top + dy + 1
+        n = Notes(out)
+        head = at(self.part_rect(app.groups[mix], "primary"))
+        n.callout(head, "For the whole playlist", 1, (head[2] + 64, head[1] - 46))
+        folded = at(self.part_rect(app.groups[news], "arrow"))
+        n.callout(folded, "Folded: six videos in one line", 2, (folded[0], out.height // K - 50), pad=2)
+        save(n.result(), "groups", self.theme)
+        app.groups.clear()
+
     def settings(self):
         self.app.open_settings()
         win = self.app.settings_win
@@ -458,7 +492,7 @@ def main():
             shots = Shots(theme)
             try:
                 for picture in (shots.hero, shots.step_paste, shots.step_choose, shots.step_files,
-                                shots.pause_resume, shots.playlist, shots.settings):
+                                shots.pause_resume, shots.playlist, shots.groups, shots.settings):
                     picture()
             finally:
                 shots.close()

@@ -1149,6 +1149,8 @@ def overrides_summary(o: dict) -> str:
         parts.append(tr("subtitles" if o["subs"] else "no subtitles"))
     if o.get("name"):
         parts.append(tr("file named by quality"))
+    if o.get("out"):
+        parts.append(tr("folder") + " " + tilde_path(o["out"], 28))
     return "  ·  ".join(parts)
 
 
@@ -1920,6 +1922,7 @@ class Item:
         self.error = ""
         self.mode = ""
         self.overrides: dict = {}              # per-item changes, see ItemDialog
+        self.group = ""                        # id of the Group it belongs to (a playlist, a subscription), or ""
         self.heights: list[int] = []           # the heights this video is available in (empty: not known)
         self.sizes: dict = {}                  # estimated download sizes, see format_summary
         self.stop = threading.Event()
@@ -1948,6 +1951,101 @@ class Item:
     @property
     def finished(self) -> bool:
         return self.status in ("done", "skipped", "failed", "cancelled")
+
+
+class Group:
+    """Downloads that belong together - the videos of a playlist or of a subscription. In the queue they sit under
+    one header that can be folded, acts on all of them and can give them a folder of their own."""
+    KINDS = {"playlist": "Playlist", "subscription": "Subscription"}
+
+    def __init__(self, gid: str, title: str, kind: str = "playlist", collapsed: bool = False, folder: bool = True,
+                 path: str = ""):
+        self.id = gid
+        self.title = title or "Playlist"
+        self.kind = kind if kind in self.KINDS else "playlist"
+        self.collapsed = collapsed
+        self.folder = folder                   # save its downloads in a folder named after it
+        self.path = path                       # ... or in this folder, chosen for the group
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "title": self.title, "kind": self.kind, "collapsed": self.collapsed,
+                "folder": self.folder, "path": self.path}
+
+    @classmethod
+    def from_dict(cls, d) -> "Group | None":
+        if not isinstance(d, dict) or not d.get("id"):
+            return None
+        return cls(str(d["id"]), str(d.get("title") or ""), str(d.get("kind") or ""), bool(d.get("collapsed")),
+                   bool(d.get("folder", True)), str(d.get("path") or ""))
+
+
+def target_dir(out, item: "Item", group: "Group | None" = None) -> Path:
+    """The folder an item's files go to. The most specific choice wins: a folder chosen for this download, the
+    one chosen for its group, the folder named after its group, the download folder."""
+    out = Path(out).expanduser()
+    if item.overrides.get("out"):
+        return Path(item.overrides["out"]).expanduser()
+    if group is not None and group.path:
+        return Path(group.path).expanduser()
+    if group is not None and group.folder:
+        return out / folder_name(group.title)
+    return out
+
+
+def folder_name(title: str) -> str:
+    """A folder name made from a title: without the characters file systems refuse, not too long, never empty."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title or "")
+    name = " ".join(name.split()).strip(" .")[:80].rstrip(" .")
+    return name or "Playlist"
+
+
+def group_summary(members: list) -> str:
+    """What a group's header says about its downloads: '3 of 12 done · 2 downloading · about 1.4 GiB to go'."""
+    total = len(members)
+    done = sum(1 for it in members if it.status in ("done", "skipped"))
+    running = sum(1 for it in members if it.status == "downloading")
+    failed = sum(1 for it in members if it.status == "failed")
+    paused = sum(1 for it in members if it.status == "paused")
+    parts = [tr("{done} of {total} done", done=done, total=total) if done
+             else tr("{total} videos", total=total)]
+    if running:
+        parts.append(f"{running} " + tr("downloading"))
+    if paused:
+        parts.append(f"{paused} " + tr("paused"))
+    if failed:
+        parts.append(f"{failed} " + tr("failed"))
+    left = sum(estimated_size(it) for it in members if it.status in ("queued", "fetching"))
+    if left:
+        parts.append(tr("about {size} to go", size=fmt_size(left)))
+    return "  ·  ".join(parts)
+
+
+def group_action(members: list) -> str:
+    """What the main button of a group's header does: Pause | Resume | Download | '' (nothing to do)."""
+    if any(it.status == "downloading" for it in members):
+        return "Pause"
+    if any(it.status == "paused" for it in members):
+        return "Resume"
+    if any(it.status == "queued" for it in members):
+        return "Download"
+    return ""
+
+
+def grouped_order(items: list) -> list:
+    """The items with the members of each group next to each other (at the place of its first member); nothing
+    else moves. Downloads start from the top, so what is shown together is also downloaded together."""
+    by_group: dict = {}
+    for it in items:
+        if it.group:
+            by_group.setdefault(it.group, []).append(it)
+    out, placed = [], set()
+    for it in items:
+        if not it.group:
+            out.append(it)
+        elif it.group not in placed:
+            placed.add(it.group)
+            out.extend(by_group[it.group])
+    return out
 
 
 class Jobs:

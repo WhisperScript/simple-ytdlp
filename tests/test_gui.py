@@ -1002,6 +1002,294 @@ class SearchSortDragAndIcon(GuiCase):
         self.assertNotEqual(shown_icon.pixelColor(16, 54).name(), "#4ade80", "the plain icon is back")
 
 
+class Groups(GuiCase):
+    """The videos of a playlist or subscription sit under one header: folded, acted on and filed together."""
+
+    def setUp(self):
+        super().setUp()
+        app.groups.clear()
+        self.addCleanup(app.groups.clear)
+        self.addCleanup(app.group_folder_var.set, True)
+
+    def playlist(self, count=3, title="My Mix: best/of"):
+        gid = app.new_group(f"p:test{len(app.groups)}", title, "playlist")
+        members = []
+        for n in range(count):
+            it = mk(100 + len(app.items), title=f"Track {n}")
+            it.group = gid
+            app.items.append(it)
+            members.append(it)
+        app._items_changed()
+        pump(30)
+        return app.groups[gid], members
+
+    def kinds(self):
+        return ["G" if isinstance(r, mod.Group) else "i" for r in app.view.rows]
+
+    def test_a_playlist_arrives_as_a_group_with_a_header(self):
+        app.single_var.set(False)
+        self.addCleanup(app.single_var.set, True)
+        with mock.patch.object(app, "_pick_playlist", lambda info: info["entries"][:3]):
+            app.add_urls([U("playlist1")])
+            self.assertTrue(wait(lambda: len(app.items) == 3, 15))
+        group = next(iter(app.groups.values()))
+        self.assertEqual((group.title, group.kind, group.collapsed, group.folder), ("My Test Playlist", "playlist", False, True))
+        self.assertEqual(self.kinds(), ["G", "i", "i", "i"])
+        self.assertEqual({it.group for it in app.items}, {group.id})
+        head = card(group)
+        self.assertEqual((head["text"]["tag"], head["primary_text"]), ("Playlist", "Download"))
+        self.assertEqual(head["full"]["summary"].split("  ·  ")[0], "3 videos")
+        self.assertEqual(head["at"].height(), queue.HEAD_H + queue.HEAD_GAP)
+        self.assertLess(head["at"].height(), card(app.items[0])["at"].height(), "a header is lower than a card")
+        self.assertEqual(app.tabbar.tabText(0), "Queue (3)", "headers are not downloads")
+
+    def test_a_single_video_picked_from_a_playlist_is_no_group(self):
+        app.single_var.set(False)
+        self.addCleanup(app.single_var.set, True)
+        with mock.patch.object(app, "_pick_playlist", lambda info: info["entries"][:1]):
+            app.add_urls([U("playlist1")])
+            self.assertTrue(wait(lambda: len(app.items) == 1 and app.items[0].status == "queued", 15))
+        self.assertEqual((app.groups, app.items[0].group, self.kinds()), ({}, "", ["i"]))
+
+    def test_folding_hides_the_members_and_the_header_still_tells(self):
+        single = mk(1)
+        app.items.append(single)
+        group, members = self.playlist(4)
+        members[0].status, members[1].status, members[1].pct = "done", "downloading", 50
+        app.row_click(members[2])
+        port = app.view.viewport()
+        head = card(group)
+        QTest.mouseClick(port, Qt.LeftButton, Qt.NoModifier, head["at"].topLeft() + head["title"].center())
+        self.assertTrue(group.collapsed)
+        self.assertEqual(self.kinds(), ["i", "G"])
+        self.assertEqual(app.selected, set(), "what is folded away is not selected any more")
+        self.assertEqual(len(app.items), 5, "nothing is removed")
+        summary = card(group)["full"]["summary"]
+        self.assertTrue(summary.startswith("1 of 4 done  ·  1 downloading"), summary)
+        self.assertEqual(card(group)["primary_text"], "Pause")
+        app.select_all()
+        self.assertEqual(app.selected, {single.id}, "selection works on what is shown")
+        app.queue_filter.set("track 3")
+        self.assertEqual(self.kinds(), ["G", "i"], "a search looks into folded groups")
+        app.queue_filter.set("my mix")
+        self.assertEqual(self.kinds(), ["G", "i", "i", "i", "i"], "the name of the group finds its members")
+        app.queue_filter.set("")
+        QTest.mouseClick(port, Qt.LeftButton, Qt.NoModifier, card(group)["at"].topLeft() + card(group)["title"].center())
+        self.assertFalse(group.collapsed)
+        self.assertEqual(self.kinds(), ["i", "G", "i", "i", "i", "i"])
+
+    def test_the_header_buttons_act_on_the_whole_group(self):
+        group, members = self.playlist(3)
+        port = app.view.viewport()
+        with mock.patch.object(app, "start_item") as start:
+            lay = card(group)
+            spot = lay["at"].topLeft() + lay["primary"].center()
+            QTest.mousePress(port, Qt.LeftButton, Qt.NoModifier, spot)
+            QTest.mouseRelease(port, Qt.LeftButton, Qt.NoModifier, spot)
+        start.assert_called_once_with(members[0])
+        self.assertFalse(group.collapsed, "a button does not fold the group")
+        members[0].status = members[1].status = "downloading"
+        with mock.patch.object(app, "pause_item") as pause:
+            app.group_primary(group)
+        self.assertEqual(pause.call_count, 3)
+        members[0].status, members[1].status = "paused", "done"
+        with mock.patch.object(app, "resume_item") as resume:
+            app.group_primary(group)
+        self.assertEqual(resume.call_count, 3)
+        for it in members:
+            it.status = "done"
+        self.assertEqual((mod.group_action(members), card(group)["primary"]), ("", None), "nothing left to do")
+        with mock.patch.object(app, "group_menu") as menu:
+            lay = card(group)
+            spot = lay["at"].topLeft() + lay["more"].center()
+            QTest.mousePress(port, Qt.LeftButton, Qt.NoModifier, spot)
+            QTest.mouseRelease(port, Qt.LeftButton, Qt.NoModifier, spot)
+        menu.assert_called_once()
+
+    def test_the_group_menu(self):
+        group, members = self.playlist(3)
+        members[0].status = "done"
+        menu = app.build_group_menu(group)
+        entries = labels(menu)
+        self.assertEqual(entries, ["Download all", "Pause all", "Retry failed", "Quality for all", "Save in its own folder",
+                                   "Choose folder …", "Open folder", "Fold", "Clear finished", "Remove the whole group"])
+        state = {a.text(): a.isEnabled() for a in menu.actions()}
+        self.assertEqual((state["Download all"], state["Pause all"], state["Retry failed"]), (True, False, False))
+        quality = next(a.menu() for a in menu.actions() if a.text() == "Quality for all")
+        next(a for a in quality.actions() if a.text() == "Audio · MP3").trigger()
+        self.assertEqual([it.wanted_mode for it in members], ["video", "mp3", "mp3"], "only what still waits")
+        self.assertIn("2 downloads", app.toast_lbl.text())
+        next(a for a in menu.actions() if a.text() == "Clear finished").trigger()
+        self.assertEqual(len(app.items), 2)
+        next(a for a in app.build_group_menu(group).actions() if a.text() == "Remove the whole group").trigger()
+        self.assertEqual((app.items, app.groups), ([], {}), "a group without downloads is gone")
+
+    def test_a_group_gets_a_folder_of_its_own(self):
+        group, members = self.playlist(2, title="My Mix: best/of")
+        out = Path(app.out_var.get())
+        self.assertEqual(app.group_out_dir(members[0], out), out / "My Mix best of")
+        self.assertEqual(app.group_out_dir(mk(1), out), out, "single videos stay where they were")
+        (WORK / "args.log").unlink(missing_ok=True)
+        app.start_item(members[0])
+        self.assertTrue(wait(lambda: all(it.status == "done" for it in members), 40), [it.status for it in members])
+        self.assertTrue(all(Path(it.path).parent == out / "My Mix best of" for it in members), members[0].path)
+        own = next(a for a in app.build_group_menu(group).actions() if a.text() == "Save in its own folder")
+        self.assertTrue(own.isChecked())
+        own.trigger()
+        self.assertEqual((group.folder, app.group_out_dir(members[0], out)), (False, out))
+        app.group_folder_var.set(False)
+        other, _ = self.playlist(2, title="Another")
+        self.assertFalse(other.folder, "the setting decides for new groups")
+        self.assertTrue(mod.load_history()[-1]["group"] == "My Mix: best/of")
+
+    def test_a_folder_can_be_chosen_for_a_group_and_for_a_single_download(self):
+        music, special = gs.scratch_dir("music-"), gs.scratch_dir("special-")
+        group, members = self.playlist(3, title="Album")
+        out = Path(app.out_var.get())
+        with mock.patch.object(app, "pick_folder", return_value=str(music)) as pick:
+            next(a for a in app.build_group_menu(group).actions() if a.text() == "Choose folder …").trigger()
+        pick.assert_called_once()
+        self.assertEqual(group.path, str(music))
+        self.assertEqual(app.group_out_dir(members[0], out), music, "the chosen folder, not one named after the group")
+        menu = app.build_group_menu(group)
+        own = next(a for a in menu.actions() if a.text() == "Save in its own folder")
+        self.assertFalse(own.isEnabled() or own.isChecked(), "the chosen folder has the say")
+
+        dialog = dialogs.ItemDialog(app, members[1])
+        self.addCleanup(dialog.close)
+        self.assertIn("Standard", dialog.out_lbl.text())
+        with mock.patch.object(app, "pick_folder", return_value=str(special)):
+            dialog.choose_folder()
+        self.assertIn(special.name[-6:], dialog.out_lbl.text())
+        dialog.apply()
+        self.assertEqual(members[1].overrides.get("out"), str(special))
+        self.assertIn("folder", card(members[1])["full"]["meta"])
+        self.assertEqual(app.group_out_dir(members[1], out), special, "the single download's folder beats the group's")
+
+        app._save_queue()
+        self.assertEqual(Group_from(group).path, str(music), "the choice is kept for the next start")
+
+        app.start_item(members[0])
+        self.assertTrue(wait(lambda: all(it.status == "done" for it in members), 40), [it.status for it in members])
+        self.assertEqual([Path(it.path).parent for it in members], [music, special, music])
+        next(a for a in app.build_group_menu(group).actions() if a.text() == "Use the standard folder").trigger()
+        self.assertEqual((group.path, app.group_out_dir(members[0], out)), ("", out / "Album"))
+        again = dialogs.ItemDialog(app, members[1])
+        self.addCleanup(again.close)
+        again.set_folder("")
+        again.apply()
+        self.assertNotIn("out", members[1].overrides)
+
+    def test_a_subscription_keeps_its_folder_for_the_videos_to_come(self):
+        shows = gs.scratch_dir("shows-")
+        channel = {"title": "Nature Channel", "is_playlist": True, "entries": [{"url": U("old1"), "title": "Old"}]}
+        app.subscriptions.clear()
+        self.addCleanup(app.subscriptions.clear)
+        self.addCleanup(mod.save_subscriptions, [])
+        with mock.patch.object(mod, "fetch_info", lambda url, **kw: channel if "@" in url else None), \
+                mock.patch.object(app, "start_all"):
+            done = []
+            app.subscribe("https://www.youtube.com/@nature", done=done.append)
+            self.assertTrue(wait(lambda: done, 10))
+            app.open_subscriptions()
+            window = app.subs_win
+            self.addCleanup(window.close)
+            self.assertEqual(window.rows()[0][2], "Standard")
+            with mock.patch.object(app, "pick_folder", return_value=str(shows)) as pick:
+                window.choose_folder()
+                pick.assert_not_called()
+                self.assertIn("Select a subscription", app.toast_lbl.text())
+                window.tree.topLevelItem(0).setSelected(True)
+                window.choose_folder()
+            self.assertEqual((app.subscriptions[0]["out"], mod.load_subscriptions()[0]["out"]), (str(shows), str(shows)))
+            self.assertIn(shows.name[-6:], window.rows()[0][2])
+            channel["entries"] = [{"url": U("new1"), "title": "New"}, *channel["entries"]]
+            app.check_subscriptions(manual=True)
+            self.assertTrue(wait(lambda: len(app.items) == 1, 10))
+            group = next(iter(app.groups.values()))
+            self.assertEqual((group.path, app.group_out_dir(app.items[0], Path("/x"))), (str(shows), shows))
+            window.tree.topLevelItem(0).setSelected(True)
+            window.set_folder("")
+            self.assertEqual((app.subscriptions[0]["out"], group.path, window.rows()[0][2]), ("", "", "Standard"))
+
+    def test_groups_stay_together_when_sorting_and_moving(self):
+        single = mk(1, title="Zzz single")
+        app.items.append(single)
+        group, members = self.playlist(3)
+        late = mk(2, title="Aaa late")
+        app.items.append(late)
+        stray = mk(3, title="Stray member")
+        stray.group = group.id
+        app.items.append(stray)                                # arrives later, e.g. from a subscription
+        app._items_changed()
+        self.assertEqual([it.title for it in app.items],
+                         ["Zzz single", "Track 0", "Track 1", "Track 2", "Stray member", "Aaa late"])
+        app.row_click(late)
+        app.move_selected(-1)
+        self.assertEqual([it.title for it in app.items][:2], ["Zzz single", "Aaa late"], "over the whole group")
+        app.move_selected(1)
+        self.assertEqual(app.items[-1], late)
+        app.row_click(members[0])
+        app.move_selected(-1)
+        self.assertEqual(app.items[1], members[0], "a member does not leave its group")
+        app.move_selected(1)
+        self.assertEqual([it.title for it in app.items][1:3], ["Track 1", "Track 0"])
+        app.sort_queue("Title")
+        titles = [it.title for it in app.items]
+        self.assertEqual(titles, ["Aaa late", "Stray member", "Track 0", "Track 1", "Track 2", "Zzz single"])
+        self.assertEqual(self.kinds(), ["i", "G", "i", "i", "i", "i", "i"])
+
+    def test_groups_survive_a_restart(self):
+        group, members = self.playlist(2)
+        group.collapsed, group.folder = True, False
+        app._save_queue()
+        app._drop(list(app.items))
+        app.groups.clear()
+        app._restore_queue()
+        back = next(iter(app.groups.values()))
+        self.assertEqual((back.title, back.kind, back.collapsed, back.folder), ("My Mix: best/of", "playlist", True, False))
+        self.assertEqual(self.kinds(), ["G"])
+        self.assertEqual(len(app.items), 2)
+
+    def test_new_videos_of_a_subscription_form_its_group(self):
+        channel = {"title": "Nature Channel", "is_playlist": True, "entries": [{"url": U("old1"), "title": "Old"}]}
+        app.subscriptions.clear()
+        self.addCleanup(app.subscriptions.clear)
+        self.addCleanup(mod.save_subscriptions, [])
+        with mock.patch.object(mod, "fetch_info", lambda url, **kw: channel if "@" in url else None), \
+                mock.patch.object(app, "start_all"):
+            done = []
+            app.subscribe("https://www.youtube.com/@nature", done=done.append)
+            self.assertTrue(wait(lambda: done, 10))
+            channel["entries"] = [{"url": U("new1"), "title": "New"}, {"url": U("new2"), "title": "Newer"}, *channel["entries"]]
+            app.check_subscriptions(manual=True)
+            self.assertTrue(wait(lambda: len(app.items) == 2, 10))
+        group = next(iter(app.groups.values()))
+        self.assertEqual((group.kind, group.title, card(group)["text"]["tag"]), ("subscription", "Nature Channel", "Subscription"))
+        self.assertEqual({it.group for it in app.items}, {group.id})
+        self.assertEqual(app.group_out_dir(app.items[0], Path("/x")), Path("/x") / "Nature Channel")
+
+    def test_many_groups_and_items_stay_fast(self):
+        t0 = time.monotonic()
+        for g in range(40):
+            gid = app.new_group(f"p:big{g}", f"Playlist {g}", "playlist")
+            for n in range(100):
+                it = mk(g * 100 + n)
+                it.group = gid
+                app.items.append(it)
+        app._items_changed()
+        pump(100)
+        self.assertLess(time.monotonic() - t0, 4)
+        self.assertEqual(len(app.view.rows), 4040)
+        t0 = time.monotonic()
+        for group in list(app.groups.values()):
+            group.collapsed = True
+        app._items_changed()
+        pump(50)
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(len(app.view.rows), 40)
+
+
 class Subscriptions(GuiCase):
     """New videos of subscribed channels and playlists are queued and downloaded by themselves."""
 
@@ -1292,6 +1580,12 @@ class QualityOnTheCard(GuiCase):
         dialog.apply()
         self.assertEqual(back.overrides.get("mode"), "video360")
         app.clear_notice("restore")
+
+
+def Group_from(group):
+    """The group as the saved queue has it."""
+    saved = next(d["group"] for d in mod.load_queue() if d.get("group") and d["group"]["id"] == group.id)
+    return mod.Group.from_dict(saved)
 
 
 def core_status(item):

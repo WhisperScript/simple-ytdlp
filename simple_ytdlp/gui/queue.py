@@ -18,7 +18,8 @@ THUMB_W, THUMB_H = 128, 72
 CARD_H, CARD_GAP = 92, 8
 BTN_W, MORE_W, BTN_H = 110, 40, 30
 QUALITY_W = 78                                  # the quality button of a waiting card
-BUTTONS = ("primary", "more", "quality")        # the parts of a card that act like buttons
+BUTTONS = ("primary", "more", "quality")        # the parts of a card (or group header) that act like buttons
+HEAD_H, HEAD_GAP = 40, 6                        # the header of a group of downloads
 TEXT_X = 166                                    # where the text starts (after strip and thumbnail)
 
 
@@ -90,6 +91,30 @@ def card_layout(item: core.Item, width: int, fonts: Fonts) -> dict:
     return out
 
 
+def header_layout(group: core.Group, members: list, width: int, fonts: Fonts) -> dict:
+    """Where everything of a group's header goes and what it says (rectangles relative to its top-left corner)."""
+    fm = fonts.fm
+    more = QRect(width - 12 - MORE_W, (HEAD_H - 26) // 2, MORE_W, 26)
+    action = core.group_action(members)
+    primary = QRect(more.left() - 6 - 96, more.top(), 96, 26) if action else None
+    right = (primary or more).left() - 12
+    tag = tr(core.Group.KINDS[group.kind])
+    tag_w = fm["badge"].horizontalAdvance(tag) + 12
+    summary = core.group_summary(members)
+    x = 34
+    room = max(right - x, 40)
+    summary_w = min(fm["small"].horizontalAdvance(summary) + 6, max(room - 90 - tag_w, 0))
+    title_w = max(min(fm["title"].horizontalAdvance(group.title), room - tag_w - 10 - (summary_w + 12 if summary_w else 0)), 30)
+    title = QRect(x, 0, title_w, HEAD_H)
+    tag_rect = QRect(title.right() + 9, (HEAD_H - fm["badge"].height() - 4) // 2, tag_w, fm["badge"].height() + 4)
+    return {"card": QRect(0, 0, width, HEAD_H), "arrow": QRect(10, 0, 22, HEAD_H), "title": title, "tag": tag_rect,
+            "summary": QRect(right - summary_w, 0, summary_w, HEAD_H) if summary_w else None,
+            "primary": primary, "more": more, "quality": None, "primary_text": tr(action) if action else "",
+            "text": {"title": fm["title"].elidedText(group.title, Qt.ElideRight, title_w), "tag": tag,
+                     "summary": fm["small"].elidedText(summary, Qt.ElideRight, summary_w) if summary_w else ""},
+            "full": {"title": group.title, "summary": summary}}
+
+
 class QueueModel(QAbstractListModel):
     """The rows of the list: the window's items, or those of them that match the search."""
 
@@ -107,6 +132,8 @@ class QueueModel(QAbstractListModel):
         if role == Qt.UserRole:
             return item
         if role in (Qt.DisplayRole, Qt.AccessibleTextRole):        # what a screen reader says
+            if isinstance(item, core.Group):
+                return f"{item.title}, {core.group_summary(self.view.app.group_members(item))}"
             return f"{item.title}, {core.status_text(item)}"
         return None
 
@@ -116,12 +143,62 @@ class CardDelegate(QStyledItemDelegate):
         super().__init__(view)
         self.view = view
 
-    def sizeHint(self, _option, _index) -> QSize:
+    def sizeHint(self, _option, index) -> QSize:
+        if isinstance(index.data(Qt.UserRole), core.Group):
+            return QSize(200, HEAD_H + HEAD_GAP)
         return QSize(200, CARD_H + CARD_GAP)
+
+    def paint_header(self, p: QPainter, option, group: core.Group) -> None:
+        view = self.view
+        c = COLORS[current_theme()]
+        fonts = view.fonts
+        lay = header_layout(group, view.app.group_members(group), option.rect.width(), fonts)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(option.rect.topLeft())
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(c["hover"]))
+        p.drawRoundedRect(QRectF(lay["card"]).adjusted(1, 1, -1, -1), 8, 8)
+        # the fold arrow
+        cx, cy = lay["arrow"].center().x() + 1, lay["arrow"].center().y() + 1
+        arrow = QPainterPath()
+        if group.collapsed:
+            arrow.moveTo(cx - 3, cy - 5); arrow.lineTo(cx + 4, cy); arrow.lineTo(cx - 3, cy + 5)       # noqa: E702
+        else:
+            arrow.moveTo(cx - 5, cy - 3); arrow.lineTo(cx, cy + 4); arrow.lineTo(cx + 5, cy - 3)       # noqa: E702
+        p.setPen(QPen(QColor(c["muted"]), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(arrow)
+        p.setFont(fonts.title)
+        p.setPen(QColor(c["text"]))
+        p.drawText(lay["title"], Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, lay["text"]["title"])
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(c["accent_soft"]))
+        p.drawRoundedRect(QRectF(lay["tag"]), 4, 4)
+        p.setFont(fonts.badge)
+        p.setPen(QColor(c["accent"]))
+        p.drawText(lay["tag"], Qt.AlignCenter, lay["text"]["tag"])
+        if lay["summary"] is not None:
+            p.setFont(fonts.small)
+            p.setPen(QColor(c["muted"]))
+            p.drawText(lay["summary"], Qt.AlignRight | Qt.AlignVCenter | Qt.TextSingleLine, lay["text"]["summary"])
+        p.setFont(fonts.small)
+        buttons = [("more", "⋯")] + ([("primary", lay["primary_text"])] if lay["primary"] is not None else [])
+        for name, text in buttons:
+            state = view.button_state(group, name)
+            p.setPen(QPen(QColor(c["border"]), 1))
+            p.setBrush(QColor(c["down"] if state == "down" else c["bg"] if state == "hover" else c["surface"]))
+            p.drawRoundedRect(QRectF(lay[name]).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+            p.setPen(QColor(c["text"]))
+            p.drawText(lay[name], Qt.AlignCenter, text)
+        p.restore()
 
     def paint(self, p: QPainter, option, index) -> None:
         item = index.data(Qt.UserRole)
         if item is None:
+            return
+        if isinstance(item, core.Group):
+            self.paint_header(p, option, item)
             return
         view, app = self.view, self.view.app
         c = COLORS[current_theme()]
@@ -226,7 +303,7 @@ class QueueView(QListView):
         self.model_ = QueueModel(self)
         self.setModel(self.model_)
         self.setItemDelegate(CardDelegate(self))
-        self.setUniformItemSizes(True)
+        self.setUniformItemSizes(False)        # group headers are lower than cards
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(24)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -264,6 +341,10 @@ class QueueView(QListView):
         except ValueError:
             return
         self.viewport().update(self.visualRect(self.model_.index(row)))
+        if item.group:                         # its group's header counts it
+            head = next((i for i in range(row - 1, -1, -1) if isinstance(self.rows[i], core.Group)), None)
+            if head is not None:
+                self.viewport().update(self.visualRect(self.model_.index(head)))
         self._animate()
 
     def refresh_rows(self) -> None:
@@ -277,9 +358,16 @@ class QueueView(QListView):
     def card(self, item) -> dict:
         """The card's layout as it is painted (texts, rectangles in viewport coordinates under 'at')."""
         rect = self.item_rect(item)
-        lay = card_layout(item, rect.width(), self.fonts)
+        if isinstance(item, core.Group):
+            lay = header_layout(item, self.app.group_members(item), rect.width(), self.fonts)
+        else:
+            lay = card_layout(item, rect.width(), self.fonts)
         lay["at"] = rect
         return lay
+
+    def item_rows(self) -> list:
+        """The downloads among the rows (without the headers of groups)."""
+        return [r for r in self.rows if not isinstance(r, core.Group)]
 
     def item_rect(self, item) -> QRect:
         return self.visualRect(self.model_.index(self.rows.index(item))) if item in self.rows else QRect()
@@ -290,7 +378,7 @@ class QueueView(QListView):
         if not first.isValid():
             return []
         end = last.row() if last.isValid() else len(self.rows) - 1
-        return self.rows[first.row():end + 1]
+        return [r for r in self.rows[first.row():end + 1] if not isinstance(r, core.Group)]
 
     def set_base_font(self, font: QFont) -> None:
         self.fonts = Fonts(font)
@@ -321,10 +409,18 @@ class QueueView(QListView):
             return None, ""
         item = index.data(Qt.UserRole)
         rect = self.visualRect(index)
+        local = pos - rect.topLeft()
+        if isinstance(item, core.Group):       # a header: its two buttons, the rest folds and unfolds
+            if local.y() > HEAD_H:
+                return None, ""
+            lay = header_layout(item, self.app.group_members(item), rect.width(), self.fonts)
+            for part in ("primary", "more"):
+                if lay[part] is not None and lay[part].contains(local):
+                    return item, part
+            return item, "head"
         if pos.y() > rect.top() + CARD_H:      # the gap below the card
             return None, ""
         lay = card_layout(item, rect.width(), self.fonts)
-        local = pos - rect.topLeft()
         for part in ("primary", "more", "quality", "title", "status"):
             if lay[part] is not None and lay[part].contains(local):
                 return item, part
@@ -375,6 +471,8 @@ class QueueView(QListView):
         elif part in BUTTONS:
             self.down = self.hover = (item.id, part)
             self.viewport().update()
+        elif isinstance(item, core.Group):
+            self.app.toggle_group(item)
         else:
             mods = event.modifiers()
             self.app.row_click(item, shift=bool(mods & Qt.ShiftModifier), toggle=bool(mods & Qt.ControlModifier))
@@ -402,7 +500,14 @@ class QueueView(QListView):
             return
         item, part = self.target(event.position().toPoint())
         if item is not None and (item.id, part) == down:
-            if part == "primary":
+            if isinstance(item, core.Group):
+                if part == "primary":
+                    self.app.group_primary(item)
+                else:
+                    rect = self.card(item)
+                    self.app.group_menu(item, self.viewport().mapToGlobal(rect["at"].topLeft()
+                                                                          + rect["more"].bottomLeft()))
+            elif part == "primary":
                 self.app.card_primary(item)
             else:
                 rect = self.card(item)
@@ -414,12 +519,16 @@ class QueueView(QListView):
 
     def mouseDoubleClickEvent(self, event) -> None:
         item, part = self.target(event.position().toPoint())
+        if isinstance(item, core.Group):       # the first click has folded it already
+            return
         if event.button() == Qt.LeftButton and item is not None and part not in BUTTONS:
             self.app.card_activate(item)
 
     def contextMenuEvent(self, event) -> None:
         item, _part = self.target(event.pos())
-        if item is not None:
+        if isinstance(item, core.Group):
+            self.app.group_menu(item, event.globalPos())
+        elif item is not None:
             self.app.card_menu(item, event.globalPos())
         elif event.reason() == event.Reason.Keyboard and self.app.selected_items():
             cur = self.app.selected_items()[0]
@@ -430,7 +539,11 @@ class QueueView(QListView):
             item, part = self.target(event.pos())
             text = ""
             if item is not None:
-                if part == "more":
+                if isinstance(item, core.Group):
+                    members = self.app.group_members(item)
+                    text = (tr("Saved in") + " " + core.tilde_path(self.app.group_out_dir(
+                        members[0], self.app.out_var.get() or core.DEFAULT_OUT), 60)) if members and part == "head" else ""
+                elif part == "more":
                     text = tr("More actions (or right-click the card)")
                 elif part == "quality":
                     text = tr("Choose the quality for this download")
