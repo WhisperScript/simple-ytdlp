@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialo
                                QVBoxLayout, QWidget)
 
 from .. import core
+from ..core import Group  # noqa: I001
 from ..core import (ALSO_AUDIO_NONE, APP_NAME, AUDIO_MODES, DEFAULT_OUT, IS_MAC, MODES,
                     NO_BROWSER, STATUS_ORDER, Item, Jobs, fmt_size, shorten)
 from . import theme
@@ -152,6 +153,7 @@ class App(QMainWindow):
         self._call.connect(self._run_call, Qt.QueuedConnection)
         self.cfg = core.load_settings()
         self.items: list[Item] = []
+        self.groups: dict[str, Group] = {}     # playlists and subscriptions whose downloads sit under one header
         self.selected: set[int] = set()        # ids of the selected queue items
         self.anchor: int | None = None         # where a shift-click range starts
         self.cursor: int | None = None         # the item the arrow keys move from
@@ -334,6 +336,7 @@ class App(QMainWindow):
         self.subs_var = Var(bool(cfg.get("subs", False)))
         self.thumb_var = Var(bool(cfg.get("thumb", False)))
         self.arch_var = Var(bool(cfg.get("archive", True)))
+        self.group_folder_var = Var(bool(cfg.get("group_folder", True)))   # playlists get a folder of their own
         self.uploader_var = Var(bool(cfg.get("uploader", False)))
         self.single_var = Var(bool(cfg.get("single", True)))
         self.sponsor_var = Var(bool(cfg.get("sponsorblock", False)))
@@ -875,7 +878,7 @@ class App(QMainWindow):
         core.save_settings({**self.collect_options(), "autostart": self.auto_var.get(),
                             "bridge": self.bridge_var.get(), "close_action": self.close_var.get(),
                             "parallel": self.parallel(), "theme": self.theme_mode.get(),
-                            "language": self.language_var.get()})
+                            "language": self.language_var.get(), "group_folder": self.group_folder_var.get()})
 
     def save_profile(self) -> None:
         name = self.profile_var.get().strip()
@@ -1127,7 +1130,8 @@ class App(QMainWindow):
                 continue
             fresh = core.unseen_entries(sub, info.get("entries") or [])
             if fresh:
-                result = self.add_urls([e["url"] for e in fresh], mode=sub.get("mode", ""))
+                gid = self.new_group("s:" + core.url_key(sub["url"]), sub.get("title") or sub["url"], "subscription")
+                result = self.add_urls([e["url"] for e in fresh], mode=sub.get("mode", ""), group=gid)
                 total += result["added"]
                 self.log(f"Subscription '{sub.get('title')}': {len(fresh)} new video(s), {result['added']} added.")
         core.save_subscriptions(self.subscriptions)
@@ -1289,7 +1293,7 @@ class App(QMainWindow):
             return ""
         return (self.name_var.get().strip() or "%(title)s") + f" [{core.quality_label(mode)}]"
 
-    def add_urls(self, urls: list[str], again: bool = False, mode: str = "") -> dict:
+    def add_urls(self, urls: list[str], again: bool = False, mode: str = "", group: str = "") -> dict:
         """Queue links. A video is in the list once per format: adding it again jumps to its card (a failed or
         cancelled one is retried; a finished one whose file is gone is downloaded again). A video that History
         has in this format, file still there, is skipped while 'Skip already downloaded' is on.
@@ -1317,6 +1321,7 @@ class App(QMainWindow):
                 continue
             item = Item(url)
             item.added_mode = mode
+            item.group = group
             if mode != window_mode:
                 item.overrides["mode"] = mode
             name = self._name_for_other_format(vkey, mode)
@@ -1356,6 +1361,12 @@ class App(QMainWindow):
 
     def _items_changed(self) -> None:
         """The list of items changed (added, removed, moved): drop stale selection, redraw, update counters."""
+        used = {it.group for it in self.items if it.group}
+        for it in self.items:
+            if it.group and it.group not in self.groups:   # (a group cannot be shown without its header)
+                it.group = ""
+        self.groups = {gid: g for gid, g in self.groups.items() if gid in used}
+        self.items[:] = core.grouped_order(self.items)
         ids = {it.id for it in self.items}
         self.selected &= ids
         if self.anchor not in ids:
@@ -1403,6 +1414,10 @@ class App(QMainWindow):
                     sub.status = "queued"
                     sub.thumb_url = e.get("thumbnail", "")
                     subs.append(sub)
+                if len(subs) > 1:                          # several videos: they stay together as a group
+                    gid = self.new_group("p:" + core.url_key(item.url), info["title"], "playlist")
+                    for sub in subs:
+                        sub.group = gid
                 at = min(at, len(self.items))
                 self.items[at:at] = subs                   # where the placeholder was
                 self.log(f"Playlist '{info['title']}': {len(subs)} videos added"
@@ -1459,12 +1474,116 @@ class App(QMainWindow):
 
     # -- selection and keyboard
 
-    def shown_items(self) -> list[Item]:
-        """The items the list shows: all of them, or those that match the search."""
+    def shown_items(self) -> list:
+        """The rows of the list, top to bottom: the items - all of them, or those that match the search - with the
+        header of each group above its members. The members of a folded group are left out (unless a search is
+        looking for them)."""
         needle = self.queue_filter.get().strip().lower()
-        if not needle:
-            return list(self.items)
-        return [it for it in self.items if needle in f"{it.title}\n{it.uploader}\n{it.url}".lower()]
+        rows, headed = [], set()
+        for it in self.items:
+            group = self.groups.get(it.group)
+            if needle:
+                where = f"{it.title}\n{it.uploader}\n{it.url}\n{group.title if group else ''}".lower()
+                if needle not in where:
+                    continue
+            if group is not None and group.id not in headed:
+                headed.add(group.id)
+                rows.append(group)
+            if group is None or needle or not group.collapsed:
+                rows.append(it)
+        return rows
+
+    # -- groups
+
+    def new_group(self, gid: str, title: str, kind: str) -> str:
+        """The id of the group for a playlist or subscription (the one that is there already, or a new one)."""
+        if gid not in self.groups:
+            self.groups[gid] = Group(gid, title, kind, folder=self.group_folder_var.get())
+        return gid
+
+    def group_members(self, group: Group) -> list[Item]:
+        return [it for it in self.items if it.group == group.id]
+
+    def toggle_group(self, group: Group) -> None:
+        """Fold a group to its header, or unfold it."""
+        group.collapsed = not group.collapsed
+        if group.collapsed:
+            self.selected -= {it.id for it in self.group_members(group)}
+        self._items_changed()
+
+    def group_primary(self, group: Group) -> None:
+        """The main button of a group's header: pause what runs, else resume what is paused, else download."""
+        members = self.group_members(group)
+        action = core.group_action(members)
+        if action == "Pause":
+            for it in members:
+                self.pause_item(it)
+        elif action == "Resume":
+            for it in members:
+                self.resume_item(it)
+        elif action == "Download":
+            first = next(it for it in members if it.status == "queued")
+            self.start_item(first)             # (starting one starts the queue, as everywhere)
+
+    def start_group(self, group: Group) -> None:
+        """Resume what is paused in the group and start what waits."""
+        members = self.group_members(group)
+        for it in members:
+            self.resume_item(it)
+        first = next((it for it in members if it.status == "queued"), None)
+        if first is not None:
+            self.start_item(first)
+
+    def set_group_mode(self, group: Group, mode: str) -> None:
+        """Download everything in the group that still waits in this quality (or as audio)."""
+        changed = sum(1 for it in self.group_members(group)
+                      if core.can_change_quality(it) and it.wanted_mode != mode and self.set_item_mode(it, mode))
+        self.toast(tr("Quality changed for {n} downloads", n=changed) if changed else "Nothing to change")
+
+    def set_group_folder(self, group: Group, on: bool) -> None:
+        group.folder = on
+        self._schedule_queue_save()
+
+    def group_out_dir(self, item: Item, out: Path) -> Path:
+        """Where the item's files go: the download folder, or the folder of its group inside it."""
+        group = self.groups.get(item.group)
+        return out / core.folder_name(group.title) if group is not None and group.folder else out
+
+    def build_group_menu(self, group: Group) -> QMenu:
+        members = self.group_members(group)
+        menu = QMenu(self)
+
+        def add(text: str, fn, enabled: bool = True):
+            action = menu.addAction(tr(text), fn)
+            action.setEnabled(enabled)
+            return action
+
+        add("Download all", lambda: self.start_group(group), any(it.status in ("queued", "paused") for it in members))
+        add("Pause all", lambda: [self.pause_item(it) for it in members],
+            any(it.status == "downloading" for it in members))
+        add("Retry failed", lambda: self.retry_items(members), any(it.status == "failed" for it in members))
+        quality = menu.addMenu(tr("Quality for all"))
+        quality.setEnabled(any(core.can_change_quality(it) for it in members))
+        for mode in MODES:
+            if mode == AUDIO_MODES[0]:
+                quality.addSeparator()
+            quality.addAction(tr(core.mode_label(mode)), lambda mode=mode: self.set_group_mode(group, mode))
+        menu.addSeparator()
+        own = add("Save in its own folder", lambda: self.set_group_folder(group, not group.folder))
+        own.setCheckable(True)
+        own.setChecked(group.folder)
+        own.setToolTip(str(self.group_out_dir(members[0], Path(self.out_var.get() or DEFAULT_OUT))) if members else "")
+        add("Open folder", lambda: core.open_folder(self.group_out_dir(
+            members[0], Path(self.out_var.get() or DEFAULT_OUT)) if members else Path(self.out_var.get())))
+        add("Fold" if not group.collapsed else "Unfold", lambda: self.toggle_group(group))
+        menu.addSeparator()
+        add("Clear finished", lambda: self.remove_items([it for it in members if it.finished]),
+            any(it.finished for it in members))
+        add("Remove the whole group", lambda: self.remove_items(members))
+        return menu
+
+    def group_menu(self, group: Group, pos) -> None:
+        self.build_group_menu(group).exec(pos)
 
     SORT_KEYS = {"Title": lambda it: it.title.lower(), "Channel": lambda it: (it.uploader.lower(), it.title.lower()),
                  "Length": lambda it: it.duration or 0, "Size": lambda it: core.estimated_size(it),
@@ -1490,7 +1609,7 @@ class App(QMainWindow):
 
     def row_click(self, item: Item, shift: bool = False, toggle: bool = False) -> None:
         """A click on a card; with Shift it extends the selection, with Ctrl (Command on a Mac) it toggles."""
-        if shift and self.anchor is not None and any(it.id == self.anchor for it in self.view.rows):
+        if shift and self.anchor is not None and any(it.id == self.anchor for it in self.view.item_rows()):
             self._select_range(self.anchor, item.id)
         elif toggle:
             self.selected ^= {item.id}
@@ -1502,27 +1621,27 @@ class App(QMainWindow):
         self.view.refresh_rows()
 
     def _select_range(self, a: int, b: int) -> None:
-        ids = [it.id for it in self.view.rows]
+        ids = [it.id for it in self.view.item_rows()]
         i, j = sorted((ids.index(a), ids.index(b)))
         self.selected = set(ids[i:j + 1])
 
     def _cursor_index(self) -> int:
-        for i, it in enumerate(self.view.rows):
+        for i, it in enumerate(self.view.item_rows()):
             if it.id == self.cursor:
                 return i
         return -1
 
     def key_move(self, delta: int, extend: bool = False) -> None:
         """Up/Down (with Shift: extend the selection); Home/End jump to the ends."""
-        if not self.view.rows:
+        if not self.view.item_rows():
             return
         cur = self._cursor_index()
         if abs(delta) > 1:
-            i = 0 if delta < 0 else len(self.view.rows) - 1
+            i = 0 if delta < 0 else len(self.view.item_rows()) - 1
         else:
-            i = 0 if cur < 0 else min(max(cur + delta, 0), len(self.view.rows) - 1)
-        item = self.view.rows[i]
-        if extend and self.anchor is not None and any(it.id == self.anchor for it in self.view.rows):
+            i = 0 if cur < 0 else min(max(cur + delta, 0), len(self.view.item_rows()) - 1)
+        item = self.view.item_rows()[i]
+        if extend and self.anchor is not None and any(it.id == self.anchor for it in self.view.item_rows()):
             self._select_range(self.anchor, item.id)
         else:
             self.selected = {item.id}
@@ -1532,7 +1651,7 @@ class App(QMainWindow):
         self.view.refresh_rows()
 
     def select_all(self) -> None:
-        self.selected = {it.id for it in self.view.rows}
+        self.selected = {it.id for it in self.view.item_rows()}
         self.view.refresh_rows()
 
     def clear_selection(self) -> None:
@@ -1557,8 +1676,18 @@ class App(QMainWindow):
         order = range(len(self.items)) if delta < 0 else range(len(self.items) - 1, -1, -1)
         for i in order:
             j = i + delta
-            if self.items[i].id in ids and 0 <= j < len(self.items) and self.items[j].id not in ids:
-                self.items[i], self.items[j] = self.items[j], self.items[i]
+            item = self.items[i]
+            if item.id not in ids or not 0 <= j < len(self.items) or self.items[j].id in ids:
+                continue
+            other = self.items[j]
+            if other.group == item.group:
+                self.items[i], self.items[j] = other, item
+            elif not item.group:               # next to a group: step over all of it - a group stays together
+                k = j
+                while 0 <= k + delta < len(self.items) and self.items[k + delta].group == other.group:
+                    k += delta
+                self.items.insert(k, self.items.pop(i))
+            # (a member at the edge of its group stays inside it)
         self._items_changed()
         if self.cursor is not None:
             cur = next((it for it in self.items if it.id == self.cursor), None)
@@ -1956,6 +2085,7 @@ class App(QMainWindow):
 
     def _launch(self, item: Item) -> None:
         opts = self.snapshot()
+        opts["out"] = self.group_out_dir(item, opts["out"])
         free = core.free_space(opts["out"])
         if free is not None and free < core.MIN_DISK:          # nothing to write to: say so instead of failing oddly
             item.status, item.error, item.retry_at = "failed", "No space left on device", 0.0
@@ -2173,6 +2303,7 @@ class App(QMainWindow):
                          "thumb_url": it.thumb_url, "overrides": it.overrides, "status": status,
                          "pct": it.pct, "size": it.size, "dests": it.dests, "added_mode": it.added_mode,
                          "heights": it.heights, "sizes": it.sizes,
+                         "group": self.groups[it.group].to_dict() if it.group in self.groups else None,
                          "interrupted": it.status == "downloading" or it.interrupted})
         core.save_queue(keep)
 
@@ -2191,6 +2322,10 @@ class App(QMainWindow):
             item.dests = [str(x) for x in d.get("dests") or []]
             item.interrupted = bool(d.get("interrupted"))
             item.added_mode = d.get("added_mode") or self.mode_key()
+            group = Group.from_dict(d.get("group"))
+            if group is not None:
+                self.groups.setdefault(group.id, group)
+                item.group = group.id
             item.heights = [int(h) for h in d.get("heights") or [] if isinstance(h, (int, float))]
             item.sizes = d.get("sizes") if isinstance(d.get("sizes"), dict) else {}
             if item.title == item.url and item.status == "queued":       # never got its preview
@@ -2265,7 +2400,8 @@ class App(QMainWindow):
 
     def _add_history(self, item: Item) -> None:
         self.history.append({"title": item.title, "url": item.url, "path": item.path, "mode": item.mode,
-                             "time": time.time(), "uploader": item.uploader})
+                             "time": time.time(), "uploader": item.uploader,
+                             "group": self.groups[item.group].title if item.group in self.groups else ""})
         core.save_history(self.history)
         self.refresh_history()
 
@@ -2276,7 +2412,7 @@ class App(QMainWindow):
         shown = 0
         for i in range(len(self.history) - 1, -1, -1):
             h = self.history[i]
-            if needle and needle not in (h.get("title", "") + " " + h.get("url", "")).lower():
+            if needle and needle not in f"{h.get('title', '')} {h.get('url', '')} {h.get('group', '')}".lower():
                 continue
             missing = bool(h.get("path")) and not Path(h["path"]).exists()
             row = HistoryRow([h.get("title", ""), core.mode_label(h.get("mode", "")),
@@ -2284,7 +2420,7 @@ class App(QMainWindow):
             row.setData(0, Qt.UserRole, i)
             row.setData(2, HistoryRow.KEY, float(h.get("time") or 0))
             row.setData(3, HistoryRow.KEY, 1 if missing else 0)
-            row.setToolTip(0, h.get("url", ""))
+            row.setToolTip(0, "\n".join(x for x in (h.get("group", ""), h.get("url", "")) if x))
             if missing:
                 for col in range(4):
                     row.setForeground(col, grey)

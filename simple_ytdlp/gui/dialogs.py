@@ -434,6 +434,8 @@ class SettingsDialog(QDialog):
         self.switch("Single video only (no playlist)", app.single_var,
                     "A link to a video inside a playlist downloads just that video.")
         self.switch("Folder per channel", app.uploader_var)
+        self.switch("Folder per playlist and subscription", app.group_folder_var,
+                    "Videos added as a playlist or by a subscription are saved in a folder named after it.")
         self.rule()
         spin = QSpinBox()
         spin.setRange(1, 4)

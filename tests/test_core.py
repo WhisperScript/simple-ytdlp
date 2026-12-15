@@ -1094,3 +1094,35 @@ class German(unittest.TestCase):
         with mock.patch.dict("os.environ", {"LC_ALL": "", "LC_MESSAGES": "", "LANG": "fr_FR.UTF-8"}):
             self.assertEqual(self.i18n.set_language("system"), "en")
             self.assertEqual(self.i18n.set_language("de"), "de")
+
+
+class GroupHelpers(unittest.TestCase):
+    def test_folder_names_are_safe_everywhere(self):
+        self.assertEqual(app.folder_name('A/B: "best" of? <2026>|*  ..'), "A B best of 2026")
+        self.assertEqual(app.folder_name("..."), "Playlist")
+        self.assertEqual(app.folder_name(""), "Playlist")
+        self.assertEqual(len(app.folder_name("x" * 300)), 80)
+        self.assertEqual(app.folder_name("Lo-Fi Mix 2026 - 日本語 🎧"), "Lo-Fi Mix 2026 - 日本語 🎧")
+
+    def test_members_are_put_next_to_each_other_and_nothing_else_moves(self):
+        def item(name, group=""):
+            it = app.Item(f"https://x.test/watch?v={name}")
+            it.title, it.group = name, group
+            return it
+        items = [item("a"), item("p1", "p"), item("b"), item("q1", "q"), item("p2", "p"), item("c"), item("q2", "q")]
+        self.assertEqual([it.title for it in app.grouped_order(items)], ["a", "p1", "p2", "b", "q1", "q2", "c"])
+        self.assertEqual(app.grouped_order([]), [])
+
+    def test_what_a_header_says(self):
+        members = []
+        for n, status in enumerate(("done", "downloading", "queued", "queued", "failed")):
+            it = app.Item(f"https://x.test/watch?v=m{n}")
+            it.status, it.heights, it.sizes = status, [720], {"720": 100 << 20}
+            members.append(it)
+        self.assertEqual(app.group_summary(members), "1 of 5 done  ·  1 downloading  ·  1 failed  ·  about 200.0 MiB to go")
+        self.assertEqual(app.group_action(members), "Pause")
+        self.assertEqual(app.group_summary(members[2:4]), "2 videos  ·  about 200.0 MiB to go")
+        self.assertEqual((app.group_action(members[2:4]), app.group_action(members[:1])), ("Download", ""))
+        group = app.Group.from_dict(app.Group("p:1", "T", "subscription", True, False).to_dict())
+        self.assertEqual((group.id, group.title, group.kind, group.collapsed, group.folder), ("p:1", "T", "subscription", True, False))
+        self.assertIsNone(app.Group.from_dict({"title": "no id"}))
