@@ -84,6 +84,18 @@ class FitLabel(QLabel):
         return QSize(self.fontMetrics().horizontalAdvance(self.options[0]) + 2, super().sizeHint().height())
 
 
+class HistoryRow(QTreeWidgetItem):
+    """A row of the History that sorts by what it means, not by how it is written ('Today 14:05' is a time)."""
+    KEY = Qt.UserRole + 1
+
+    def __lt__(self, other) -> bool:
+        column = self.treeWidget().sortColumn() if self.treeWidget() is not None else 0
+        mine, theirs = self.data(column, self.KEY), other.data(column, self.KEY)
+        if mine is None or theirs is None:
+            return self.text(column).lower() < other.text(column).lower()
+        return mine < theirs
+
+
 class Tray:
     """The icon in the notification area (Windows, Linux) or the menu bar (Mac) with 'Open' and 'Quit', so the
     program can keep running after its window is closed."""
@@ -427,6 +439,16 @@ class App(QMainWindow):
         self.queue_search.setFixedWidth(190)
         self.queue_filter.trace_add("write", self._items_changed)
         tabs.addWidget(self.queue_search)
+        tabs.addSpacing(6)
+        self.sort_btn = QPushButton(tr("Sort") + "  ▾")        # the same as Queue > Sort by, where it is seen
+        self.sort_btn.setObjectName("compact")
+        self.sort_btn.setAccessibleName("Sort the queue")
+        self.sort_btn.setToolTip("Put the downloads in order - they start from the top")
+        self.sort_menu = QMenu(self.sort_btn)
+        for name in self.SORT_KEYS:
+            self.sort_menu.addAction(tr(name), lambda name=name: self.sort_queue(name))
+        self.sort_btn.setMenu(self.sort_menu)
+        tabs.addWidget(self.sort_btn)
         self.summary = muted(FitLabel())
         tabs.addWidget(self.summary, 1)
         main.addLayout(tabs)
@@ -543,6 +565,8 @@ class App(QMainWindow):
         self.hist.setContextMenuPolicy(Qt.CustomContextMenu)
         self.hist.customContextMenuRequested.connect(self._hist_menu)
         self.hist.itemDoubleClicked.connect(lambda *_: self.hist_open())
+        self.hist.setSortingEnabled(True)                      # a click on a column title sorts by it
+        self.hist.sortByColumn(2, Qt.DescendingOrder)          # newest first
         header = self.hist.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, header.ResizeMode.Stretch)
@@ -598,10 +622,16 @@ class App(QMainWindow):
 
     def _show_page(self, i: int) -> None:
         self.stack.setCurrentIndex(i)
-        self.queue_search.setVisible(i == 0 and (len(self.items) > 1 or bool(self.queue_filter.get())))
+        self._show_queue_tools()
         if i == 2:
             bar = self.log_box.verticalScrollBar()
             bar.setValue(bar.maximum())
+
+    def _show_queue_tools(self) -> None:
+        """Search and sort sit next to the tabs while the queue is in front and has something to search or sort."""
+        on_queue = self.stack.currentIndex() == 0
+        self.queue_search.setVisible(on_queue and (len(self.items) > 1 or bool(self.queue_filter.get())))
+        self.sort_btn.setVisible(on_queue and len(self.items) > 1)
 
     def toast(self, text: str, ms: int = 3500) -> None:
         """A short message at the bottom of the list that goes away by itself (instead of a dialog)."""
@@ -2071,8 +2101,7 @@ class App(QMainWindow):
         self.start_btn.setText(tr("Resume all" if counts["paused"] else "Download all")
                                + (f" ({startable})" if startable else ""))
         self.clear_btn.setVisible(any(it.finished for it in self.items))
-        self.queue_search.setVisible(self.stack.currentIndex() == 0 and (len(self.items) > 1
-                                                                         or bool(self.queue_filter.get())))
+        self._show_queue_tools()
         self.stop_btn.setVisible(bool(counts["downloading"] or self.running))
         self._update_empty()
         self._update_title()
@@ -2233,9 +2262,11 @@ class App(QMainWindow):
             if needle and needle not in (h.get("title", "") + " " + h.get("url", "")).lower():
                 continue
             missing = bool(h.get("path")) and not Path(h["path"]).exists()
-            row = QTreeWidgetItem([h.get("title", ""), core.mode_label(h.get("mode", "")),
-                                   core.humanize_when(h.get("time", 0)), tr("missing") if missing else "✓"])
+            row = HistoryRow([h.get("title", ""), core.mode_label(h.get("mode", "")),
+                              core.humanize_when(h.get("time", 0)), tr("missing") if missing else "✓"])
             row.setData(0, Qt.UserRole, i)
+            row.setData(2, HistoryRow.KEY, float(h.get("time") or 0))
+            row.setData(3, HistoryRow.KEY, 1 if missing else 0)
             row.setToolTip(0, h.get("url", ""))
             if missing:
                 for col in range(4):
