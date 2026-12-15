@@ -1656,7 +1656,8 @@ def launch_command(frozen: bool | None = None, platform: str | None = None) -> l
         if platform == "darwin":
             for parent in exe.parents:
                 if parent.suffix == ".app":
-                    return ["/usr/bin/open", "-a", str(parent), "--args"]
+                    # -g -j: in the background and hidden - starting at login must not push itself to the front
+                    return ["/usr/bin/open", "-g", "-j", "-a", str(parent), "--args"]
         if platform.startswith("linux") and os.environ.get("APPIMAGE") and os.environ.get("APPDIR"):
             return [os.environ["APPIMAGE"]]     # the file the user has, not its temporary mount
         return [str(exe)]

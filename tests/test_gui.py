@@ -1744,6 +1744,32 @@ class Background(GuiCase):
             app._setup_background(False, False)
             hide.assert_not_called()
 
+    def test_on_a_mac_a_start_at_login_stays_hidden_and_a_dock_click_still_opens_the_window(self):
+        self.addCleanup(app.show)
+        self.addCleanup(setattr, app, "_quiet_until", 0.0)
+        with mock.patch.object(app, "_sync_login"), mock.patch.object(app, "hide_window", lambda quietly=False: app.hide()):
+            app._setup_background(True, False)                 # what a start with --background does
+        self.assertFalse(app.isVisible())
+        self.assertGreater(app._quiet_until, time.monotonic() + 10)
+        with mock.patch.object(app, "show_window") as show:
+            app._hidden_since -= 30                            # logging in takes its time
+            app._app_state_changed(Qt.ApplicationActive)       # the system activates what it has just started
+            show.assert_not_called()
+            app._app_state_changed(Qt.ApplicationInactive)
+            show.assert_not_called()
+            app._app_state_changed(Qt.ApplicationActive)       # later: the user clicks the Dock icon
+            show.assert_called_once()
+        app._quiet_until = time.monotonic() - 1                # started quietly long ago, never activated since
+        with mock.patch.object(app, "show_window") as show:
+            app._app_state_changed(Qt.ApplicationActive)
+            show.assert_called_once()
+        app.show()
+        app.hide()
+        app._hidden_since = time.monotonic()                   # closing the window is not a Dock click either
+        with mock.patch.object(app, "show_window") as show:
+            app._app_state_changed(Qt.ApplicationActive)
+            show.assert_not_called()
+
     def test_the_tray_shows_the_progress_in_its_tooltip(self):
         item = mk(1, status="downloading")
         item.pct = 40.0

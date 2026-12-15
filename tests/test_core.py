@@ -682,7 +682,7 @@ class Autostart(unittest.TestCase):
             self.assertEqual(app.launch_command(frozen=True, platform="win32"), [r"C:\Apps\simple-ytdlp.exe"])
         with mock.patch.object(app.sys, "executable", "/Applications/simple-ytdlp.app/Contents/MacOS/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="darwin"),
-                             ["/usr/bin/open", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
+                             ["/usr/bin/open", "-g", "-j", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
         with mock.patch.object(app.sys, "executable", "/opt/simple-ytdlp/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="linux"),
                              [str(Path("/opt/simple-ytdlp/simple-ytdlp"))])

@@ -169,6 +169,7 @@ class App(QMainWindow):
         self.instance: core.InstanceLock | None = None
         self._login_busy = False
         self._hidden_since = 0.0
+        self._quiet_until = 0.0                # Mac: until when an activation is the start itself, see _app_state_changed
         self.settings_win = None
         self.subs_check = None
         self.profile_combo = None
@@ -2467,14 +2468,25 @@ class App(QMainWindow):
         if IS_MAC:
             QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
         if start_hidden and self._can_hide():
+            self._quiet_until = time.monotonic() + self.QUIET_START
             self.hide_window(quietly=True)
         else:
             self.show()
 
+    QUIET_START = 45.0                         # seconds after a start at login in which the Mac may activate us
+
     def _app_state_changed(self, state) -> None:
-        """Mac: a click on the Dock icon while the window is hidden brings it back."""
-        if (state == Qt.ApplicationActive and not self.isVisible() and not self._closing
-                and time.monotonic() - self._hidden_since > 3.0):          # not while it is just starting hidden
+        """Mac: a click on the Dock icon while the window is hidden brings it back. Being started activates the
+        program as well - at login that can take a while - and that must not open the window of a program that
+        was asked to start out of sight: the first activation after such a start is not a click."""
+        if state != Qt.ApplicationActive or self.isVisible() or self._closing:
+            return
+        if self._quiet_until:
+            started_quietly = time.monotonic() < self._quiet_until
+            self._quiet_until = 0.0
+            if started_quietly:
+                return
+        if time.monotonic() - self._hidden_since > 1.0:                    # (hiding the window is not a click either)
             self.show_window()
 
     def _sync_login(self) -> None:
