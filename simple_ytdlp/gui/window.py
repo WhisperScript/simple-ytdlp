@@ -63,6 +63,7 @@ class FitLabel(QLabel):
 
     def set_options(self, options: list[str]) -> None:
         self.options = options or [""]
+        self.updateGeometry()                  # the shortest text is what the label insists on, see below
         self._fit()
 
     def resizeEvent(self, event) -> None:
@@ -78,10 +79,23 @@ class FitLabel(QLabel):
             self.setText(text)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(10, super().minimumSizeHint().height())
+        # room for the shortest text: before that is cut, the things next to the label give way (the search field)
+        return QSize(self.fontMetrics().horizontalAdvance(self.options[-1]) + 2, super().minimumSizeHint().height())
 
     def sizeHint(self) -> QSize:
         return QSize(self.fontMetrics().horizontalAdvance(self.options[0]) + 2, super().sizeHint().height())
+
+
+class HistoryRow(QTreeWidgetItem):
+    """A row of the History that sorts by what it means, not by how it is written ('Today 14:05' is a time)."""
+    KEY = Qt.UserRole + 1
+
+    def __lt__(self, other) -> bool:
+        column = self.treeWidget().sortColumn() if self.treeWidget() is not None else 0
+        mine, theirs = self.data(column, self.KEY), other.data(column, self.KEY)
+        if mine is None or theirs is None:
+            return self.text(column).lower() < other.text(column).lower()
+        return mine < theirs
 
 
 class Tray:
@@ -169,6 +183,8 @@ class App(QMainWindow):
         self.instance: core.InstanceLock | None = None
         self._login_busy = False
         self._hidden_since = 0.0
+        self._search_asked = False             # Ctrl+F: show the search field even where there is little room
+        self._quiet_until = 0.0                # Mac: until when an activation is the start itself, see _app_state_changed
         self.settings_win = None
         self.subs_check = None
         self.profile_combo = None
@@ -423,9 +439,21 @@ class App(QMainWindow):
         self.queue_search.setPlaceholderText("Search the queue")
         self.queue_search.setAccessibleName("Search the queue")
         self.queue_search.setClearButtonEnabled(True)
-        self.queue_search.setFixedWidth(190)
+        self.queue_search.setMinimumWidth(70)                  # it gives way to the summary in a narrow window
+        self.queue_search.setMaximumWidth(190)
         self.queue_filter.trace_add("write", self._items_changed)
+        self.queue_search.editingFinished.connect(self._search_left)
         tabs.addWidget(self.queue_search)
+        tabs.addSpacing(6)
+        self.sort_btn = QPushButton(tr("Sort") + "  ▾")        # the same as Queue > Sort by, where it is seen
+        self.sort_btn.setObjectName("compact")
+        self.sort_btn.setAccessibleName("Sort the queue")
+        self.sort_btn.setToolTip("Put the downloads in order - they start from the top")
+        self.sort_menu = QMenu(self.sort_btn)
+        for name in self.SORT_KEYS:
+            self.sort_menu.addAction(tr(name), lambda name=name: self.sort_queue(name))
+        self.sort_btn.setMenu(self.sort_menu)
+        tabs.addWidget(self.sort_btn)
         self.summary = muted(FitLabel())
         tabs.addWidget(self.summary, 1)
         main.addLayout(tabs)
@@ -542,6 +570,8 @@ class App(QMainWindow):
         self.hist.setContextMenuPolicy(Qt.CustomContextMenu)
         self.hist.customContextMenuRequested.connect(self._hist_menu)
         self.hist.itemDoubleClicked.connect(lambda *_: self.hist_open())
+        self.hist.setSortingEnabled(True)                      # a click on a column title sorts by it
+        self.hist.sortByColumn(2, Qt.DescendingOrder)          # newest first
         header = self.hist.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, header.ResizeMode.Stretch)
@@ -597,10 +627,26 @@ class App(QMainWindow):
 
     def _show_page(self, i: int) -> None:
         self.stack.setCurrentIndex(i)
-        self.queue_search.setVisible(i == 0 and (len(self.items) > 1 or bool(self.queue_filter.get())))
+        self._show_queue_tools()
         if i == 2:
             bar = self.log_box.verticalScrollBar()
             bar.setValue(bar.maximum())
+
+    def _search_left(self) -> None:
+        if not self.queue_filter.get():
+            self._search_asked = False
+            self._show_queue_tools()
+
+    def _show_queue_tools(self) -> None:
+        """Search and sort sit next to the tabs while the queue is in front and has something to search or sort."""
+        on_queue = self.stack.currentIndex() == 0
+        several = len(self.items) > 1
+        self.sort_btn.setVisible(on_queue and several)
+        # In a narrow window the summary comes first: the search field steps aside (Ctrl+F still brings it up).
+        room = (self.centralWidget().width() - 36 - self.tabbar.sizeHint().width() - 28
+                - (self.sort_btn.sizeHint().width() + 6 if several else 0) - self.summary.minimumSizeHint().width())
+        wanted = bool(self.queue_filter.get()) or self._search_asked
+        self.queue_search.setVisible(on_queue and (wanted or (several and room >= 110)))
 
     def toast(self, text: str, ms: int = 3500) -> None:
         """A short message at the bottom of the list that goes away by itself (instead of a dialog)."""
@@ -623,6 +669,8 @@ class App(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "sort_btn"):
+            self._show_queue_tools()
         if self.toast_lbl.isVisible():
             self._place_toast()
 
@@ -2070,8 +2118,7 @@ class App(QMainWindow):
         self.start_btn.setText(tr("Resume all" if counts["paused"] else "Download all")
                                + (f" ({startable})" if startable else ""))
         self.clear_btn.setVisible(any(it.finished for it in self.items))
-        self.queue_search.setVisible(self.stack.currentIndex() == 0 and (len(self.items) > 1
-                                                                         or bool(self.queue_filter.get())))
+        self._show_queue_tools()
         self.stop_btn.setVisible(bool(counts["downloading"] or self.running))
         self._update_empty()
         self._update_title()
@@ -2232,9 +2279,11 @@ class App(QMainWindow):
             if needle and needle not in (h.get("title", "") + " " + h.get("url", "")).lower():
                 continue
             missing = bool(h.get("path")) and not Path(h["path"]).exists()
-            row = QTreeWidgetItem([h.get("title", ""), core.mode_label(h.get("mode", "")),
-                                   core.humanize_when(h.get("time", 0)), tr("missing") if missing else "✓"])
+            row = HistoryRow([h.get("title", ""), core.mode_label(h.get("mode", "")),
+                              core.humanize_when(h.get("time", 0)), tr("missing") if missing else "✓"])
             row.setData(0, Qt.UserRole, i)
+            row.setData(2, HistoryRow.KEY, float(h.get("time") or 0))
+            row.setData(3, HistoryRow.KEY, 1 if missing else 0)
             row.setToolTip(0, h.get("url", ""))
             if missing:
                 for col in range(4):
@@ -2434,7 +2483,8 @@ class App(QMainWindow):
 
     def focus_search(self) -> None:
         self.select_tab(0)
-        self.queue_search.setVisible(True)
+        self._search_asked = True              # until it is left empty again
+        self._show_queue_tools()
         self.queue_search.setFocus()
         self.queue_search.selectAll()
 
@@ -2467,14 +2517,25 @@ class App(QMainWindow):
         if IS_MAC:
             QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
         if start_hidden and self._can_hide():
+            self._quiet_until = time.monotonic() + self.QUIET_START
             self.hide_window(quietly=True)
         else:
             self.show()
 
+    QUIET_START = 45.0                         # seconds after a start at login in which the Mac may activate us
+
     def _app_state_changed(self, state) -> None:
-        """Mac: a click on the Dock icon while the window is hidden brings it back."""
-        if (state == Qt.ApplicationActive and not self.isVisible() and not self._closing
-                and time.monotonic() - self._hidden_since > 3.0):          # not while it is just starting hidden
+        """Mac: a click on the Dock icon while the window is hidden brings it back. Being started activates the
+        program as well - at login that can take a while - and that must not open the window of a program that
+        was asked to start out of sight: the first activation after such a start is not a click."""
+        if state != Qt.ApplicationActive or self.isVisible() or self._closing:
+            return
+        if self._quiet_until:
+            started_quietly = time.monotonic() < self._quiet_until
+            self._quiet_until = 0.0
+            if started_quietly:
+                return
+        if time.monotonic() - self._hidden_since > 1.0:                    # (hiding the window is not a click either)
             self.show_window()
 
     def _sync_login(self) -> None:

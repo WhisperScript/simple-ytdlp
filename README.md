@@ -196,8 +196,9 @@ while it runs (it keeps running in the background, see below).
 
 ### More
 
-- **Search and sort:** with more than one download a search field appears above the list (**Ctrl+F** / **⌘F**);
-  **Queue → Sort by** orders the list by title, channel, length, size or status - downloads start from the top.
+- **Search and sort:** with more than one download a search field and a **Sort** button appear above the list
+  (**Ctrl+F** / **⌘F**). Sort orders the queue by title, channel, length, size or status - downloads start from the
+  top; choosing the same order again turns it round. In the History, click a column title to sort by it.
 - **Drag the file out:** drag a finished card into a folder, a chat or an editor to use the file right away.
 - **Progress at a glance:** while downloads run, the icon in the Dock or task bar carries a progress bar.
 - **In your language:** English or German - follows your computer, or choose under **Settings … → General → Language**.

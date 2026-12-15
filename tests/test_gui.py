@@ -151,6 +151,8 @@ class GuiCase(unittest.TestCase):
         app.sync_mode_options()
         app.hist_filter.set("")
         app.log_filter.set("")
+        app.queue_filter.set("")
+        app._search_asked = False
         app.clear_log()
         app.select_tab(0)
         self.out = gs.scratch_dir("out-")
@@ -910,6 +912,38 @@ class SearchSortDragAndIcon(GuiCase):
         app.sort_queue("Channel")
         self.assertEqual(self.titles(), ["Bread", "Zebra", "Alpine", "Mountain"])
         self.assertIn("Sort by", app.menu_titles()["Queue"])
+
+    def test_in_a_narrow_window_the_search_field_makes_room_for_the_summary(self):
+        self.fill()
+        self.addCleanup(lambda: app.resize(920, 760))
+        with mock.patch.object(app.summary, "minimumSizeHint", lambda: win.QSize(420, 20)):   # a long summary
+            app.resize(760, 560)
+            pump(100)
+            self.assertFalse(shown(app.queue_search))
+            self.assertTrue(shown(app.sort_btn))
+            app.focus_search()
+            pump(50)
+            self.assertTrue(shown(app.queue_search), "asked for by Ctrl+F it comes back")
+            app.queue_filter.set("bread")
+            app.view.setFocus()
+            app._show_queue_tools()
+            self.assertTrue(shown(app.queue_search), "a search that is in use stays in sight")
+            app.queue_filter.set("")
+            app.resize(1300, 760)
+            pump(100)
+            self.assertTrue(shown(app.queue_search))
+
+    def test_the_sort_button_next_to_the_search_does_the_same_as_the_menu(self):
+        self.assertFalse(shown(app.sort_btn), "nothing to sort yet")
+        self.fill()
+        self.assertTrue(shown(app.sort_btn))
+        self.assertEqual(labels(app.sort_menu), ["Title", "Channel", "Length", "Size", "Status"])
+        next(a for a in app.sort_menu.actions() if a.text() == "Length").trigger()
+        self.assertEqual(self.titles(), ["Bread", "Alpine", "Mountain", "Zebra"])
+        app.select_tab(2)
+        self.assertFalse(shown(app.sort_btn), "it belongs to the queue")
+        app.select_tab(0)
+        self.assertTrue(shown(app.sort_btn))
 
     def test_finished_files_can_be_dragged_out_of_the_window(self):
         items = self.fill()
@@ -1744,6 +1778,32 @@ class Background(GuiCase):
             app._setup_background(False, False)
             hide.assert_not_called()
 
+    def test_on_a_mac_a_start_at_login_stays_hidden_and_a_dock_click_still_opens_the_window(self):
+        self.addCleanup(app.show)
+        self.addCleanup(setattr, app, "_quiet_until", 0.0)
+        with mock.patch.object(app, "_sync_login"), mock.patch.object(app, "hide_window", lambda quietly=False: app.hide()):
+            app._setup_background(True, False)                 # what a start with --background does
+        self.assertFalse(app.isVisible())
+        self.assertGreater(app._quiet_until, time.monotonic() + 10)
+        with mock.patch.object(app, "show_window") as show:
+            app._hidden_since -= 30                            # logging in takes its time
+            app._app_state_changed(Qt.ApplicationActive)       # the system activates what it has just started
+            show.assert_not_called()
+            app._app_state_changed(Qt.ApplicationInactive)
+            show.assert_not_called()
+            app._app_state_changed(Qt.ApplicationActive)       # later: the user clicks the Dock icon
+            show.assert_called_once()
+        app._quiet_until = time.monotonic() - 1                # started quietly long ago, never activated since
+        with mock.patch.object(app, "show_window") as show:
+            app._app_state_changed(Qt.ApplicationActive)
+            show.assert_called_once()
+        app.show()
+        app.hide()
+        app._hidden_since = time.monotonic()                   # closing the window is not a Dock click either
+        with mock.patch.object(app, "show_window") as show:
+            app._app_state_changed(Qt.ApplicationActive)
+            show.assert_not_called()
+
     def test_the_tray_shows_the_progress_in_its_tooltip(self):
         item = mk(1, status="downloading")
         item.pct = 40.0
@@ -1852,6 +1912,26 @@ class HistoryAndLog(GuiCase):
         pump(30)
         self.assertEqual(len(app.history_rows()), 1)
         self.assertIn("of 3", app.hist_count.text())
+
+    def test_a_click_on_a_column_title_sorts_the_history(self):
+        self.fill()
+        header = app.hist.header()
+        self.addCleanup(app.hist.sortByColumn, 2, Qt.DescendingOrder)
+        self.assertEqual([r[0] for r in app.history_rows()], ["Alpha song", "Beta clip", "Gamma talk"], "newest first")
+        app.hist.sortByColumn(2, Qt.AscendingOrder)
+        self.assertEqual([r[0] for r in app.history_rows()], ["Gamma talk", "Beta clip", "Alpha song"],
+                         "by the time itself - 'Today' and 'Yesterday' are not sorted as words")
+        app.hist.sortByColumn(0, Qt.DescendingOrder)
+        self.assertEqual([r[0] for r in app.history_rows()], ["Gamma talk", "Beta clip", "Alpha song"])
+        app.hist.sortByColumn(0, Qt.AscendingOrder)
+        self.assertEqual([r[0] for r in app.history_rows()], ["Alpha song", "Beta clip", "Gamma talk"])
+        self.assertTrue(header.isSortIndicatorShown() and header.sectionsClickable())
+        app.select_history([0])
+        self.assertEqual(app._selected_history()[0]["title"], "Alpha song", "actions follow the row, however sorted")
+        app.hist_filter.set("beta")
+        self.assertEqual([r[0] for r in app.history_rows()], ["Beta clip"])
+        app.hist_filter.set("")
+        self.assertEqual([r[0] for r in app.history_rows()], ["Alpha song", "Beta clip", "Gamma talk"], "the order stays")
 
     def test_history_actions_work_on_the_selected_rows(self):
         self.fill()

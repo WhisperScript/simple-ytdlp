@@ -31,7 +31,8 @@ TEXTS = {
     "Keeps the video and saves the sound as a separate file next to it":
         "Behält das Video und speichert den Ton zusätzlich als eigene Datei",
     "Settings": "Einstellungen", "Queue": "Warteschlange", "History": "Verlauf", "Log": "Protokoll",
-    "Search the queue": "Warteschlange durchsuchen", "Download queue": "Warteschlange",
+    "Search the queue": "Warteschlange durchsuchen", "Sort": "Sortieren", "Sort the queue": "Warteschlange sortieren",
+    "Put the downloads in order - they start from the top": "Downloads ordnen – sie starten von oben", "Download queue": "Warteschlange",
     "Best quality": "Beste Qualität", "Up to 4K": "Bis 4K", "Up to 1440p": "Bis 1440p", "Up to 1080p": "Bis 1080p",
     "Up to 720p": "Bis 720p", "Up to 480p": "Bis 480p",
     "Paste a link to get started": "Füge einen Link ein, um loszulegen",

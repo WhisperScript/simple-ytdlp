@@ -85,6 +85,7 @@ QLineEdit { padding: 5px 8px; min-height: 20px; }
 QLineEdit:focus, QPlainTextEdit:focus, QTreeWidget:focus, QListWidget:focus { border-color: %(accent)s; }
 QLineEdit#link { padding: 8px 10px; }
 QLineEdit#compact { padding: 2px 8px; }
+QPushButton#compact { padding: 2px 10px; min-height: 18px; }
 QComboBox, QSpinBox { background: %(surface)s; color: %(text)s; border: 1px solid %(border)s; border-radius: 6px;
               padding: 5px 8px; min-height: 20px; }
 QComboBox:hover { background: %(hover)s; }

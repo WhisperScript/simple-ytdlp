@@ -682,7 +682,7 @@ class Autostart(unittest.TestCase):
             self.assertEqual(app.launch_command(frozen=True, platform="win32"), [r"C:\Apps\simple-ytdlp.exe"])
         with mock.patch.object(app.sys, "executable", "/Applications/simple-ytdlp.app/Contents/MacOS/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="darwin"),
-                             ["/usr/bin/open", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
+                             ["/usr/bin/open", "-g", "-j", "-a", str(Path("/Applications/simple-ytdlp.app")), "--args"])
         with mock.patch.object(app.sys, "executable", "/opt/simple-ytdlp/simple-ytdlp"):
             self.assertEqual(app.launch_command(frozen=True, platform="linux"),
                              [str(Path("/opt/simple-ytdlp/simple-ytdlp"))])
@@ -790,8 +790,12 @@ class Autostart(unittest.TestCase):
         self.assertTrue(first.claim())
         second = app.InstanceLock(port)
         self.assertFalse(second.claim(show=True))
+        end = time.monotonic() + 5             # the first one answers, then shows its window - in its own thread
+        while not shown and time.monotonic() < end:
+            time.sleep(0.01)
         self.assertEqual(shown, [1])
         self.assertFalse(second.claim(show=False), "a start at login only checks")
+        time.sleep(0.3)
         self.assertEqual(shown, [1], "... and does not pop the window up")
 
     def test_after_a_self_update_the_new_start_waits_for_the_old_one(self):
