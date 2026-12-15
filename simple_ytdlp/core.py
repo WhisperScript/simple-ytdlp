@@ -1149,6 +1149,8 @@ def overrides_summary(o: dict) -> str:
         parts.append(tr("subtitles" if o["subs"] else "no subtitles"))
     if o.get("name"):
         parts.append(tr("file named by quality"))
+    if o.get("out"):
+        parts.append(tr("folder") + " " + tilde_path(o["out"], 28))
     return "  ·  ".join(parts)
 
 
@@ -1956,23 +1958,38 @@ class Group:
     one header that can be folded, acts on all of them and can give them a folder of their own."""
     KINDS = {"playlist": "Playlist", "subscription": "Subscription"}
 
-    def __init__(self, gid: str, title: str, kind: str = "playlist", collapsed: bool = False, folder: bool = True):
+    def __init__(self, gid: str, title: str, kind: str = "playlist", collapsed: bool = False, folder: bool = True,
+                 path: str = ""):
         self.id = gid
         self.title = title or "Playlist"
         self.kind = kind if kind in self.KINDS else "playlist"
         self.collapsed = collapsed
         self.folder = folder                   # save its downloads in a folder named after it
+        self.path = path                       # ... or in this folder, chosen for the group
 
     def to_dict(self) -> dict:
         return {"id": self.id, "title": self.title, "kind": self.kind, "collapsed": self.collapsed,
-                "folder": self.folder}
+                "folder": self.folder, "path": self.path}
 
     @classmethod
     def from_dict(cls, d) -> "Group | None":
         if not isinstance(d, dict) or not d.get("id"):
             return None
         return cls(str(d["id"]), str(d.get("title") or ""), str(d.get("kind") or ""), bool(d.get("collapsed")),
-                   bool(d.get("folder", True)))
+                   bool(d.get("folder", True)), str(d.get("path") or ""))
+
+
+def target_dir(out, item: "Item", group: "Group | None" = None) -> Path:
+    """The folder an item's files go to. The most specific choice wins: a folder chosen for this download, the
+    one chosen for its group, the folder named after its group, the download folder."""
+    out = Path(out).expanduser()
+    if item.overrides.get("out"):
+        return Path(item.overrides["out"]).expanduser()
+    if group is not None and group.path:
+        return Path(group.path).expanduser()
+    if group is not None and group.folder:
+        return out / folder_name(group.title)
+    return out
 
 
 def folder_name(title: str) -> str:

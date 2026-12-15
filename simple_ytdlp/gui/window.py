@@ -1131,6 +1131,7 @@ class App(QMainWindow):
             fresh = core.unseen_entries(sub, info.get("entries") or [])
             if fresh:
                 gid = self.new_group("s:" + core.url_key(sub["url"]), sub.get("title") or sub["url"], "subscription")
+                self.groups[gid].path = sub.get("out") or self.groups[gid].path
                 result = self.add_urls([e["url"] for e in fresh], mode=sub.get("mode", ""), group=gid)
                 total += result["added"]
                 self.log(f"Subscription '{sub.get('title')}': {len(fresh)} new video(s), {result['added']} added.")
@@ -1544,10 +1545,36 @@ class App(QMainWindow):
         group.folder = on
         self._schedule_queue_save()
 
+    def choose_group_folder(self, group: Group) -> None:
+        """Pick the folder the downloads of this group go to (a subscription remembers it for later videos)."""
+        path = self.pick_folder(group.path or self.out_var.get() or str(DEFAULT_OUT))
+        if path:
+            self.set_group_path(group, path)
+
+    def set_group_path(self, group: Group, path: str) -> None:
+        group.path = path
+        for sub in self.subscriptions:
+            if group.id == "s:" + core.url_key(sub["url"]):
+                sub["out"] = path
+                core.save_subscriptions(self.subscriptions)
+        self.view.refresh_rows()
+        self._schedule_queue_save()
+        self._refresh_subs_win()
+
+    def set_subscription_folder(self, urls, path: str) -> None:
+        """Where the new videos of these subscriptions are saved ('' = the standard folder again)."""
+        for sub in self.subscriptions:
+            if sub["url"] in urls:
+                sub["out"] = path
+                group = self.groups.get("s:" + core.url_key(sub["url"]))
+                if group is not None:
+                    group.path = path
+        core.save_subscriptions(self.subscriptions)
+        self._schedule_queue_save()
+
     def group_out_dir(self, item: Item, out: Path) -> Path:
         """Where the item's files go: the download folder, or the folder of its group inside it."""
-        group = self.groups.get(item.group)
-        return out / core.folder_name(group.title) if group is not None and group.folder else out
+        return core.target_dir(out, item, self.groups.get(item.group))
 
     def build_group_menu(self, group: Group) -> QMenu:
         members = self.group_members(group)
@@ -1569,10 +1596,12 @@ class App(QMainWindow):
                 quality.addSeparator()
             quality.addAction(tr(core.mode_label(mode)), lambda mode=mode: self.set_group_mode(group, mode))
         menu.addSeparator()
-        own = add("Save in its own folder", lambda: self.set_group_folder(group, not group.folder))
+        own = add("Save in its own folder", lambda: self.set_group_folder(group, not group.folder), not group.path)
         own.setCheckable(True)
-        own.setChecked(group.folder)
-        own.setToolTip(str(self.group_out_dir(members[0], Path(self.out_var.get() or DEFAULT_OUT))) if members else "")
+        own.setChecked(group.folder and not group.path)
+        add("Choose folder …", lambda: self.choose_group_folder(group))
+        if group.path:
+            add("Use the standard folder", lambda: self.set_group_path(group, ""))
         add("Open folder", lambda: core.open_folder(self.group_out_dir(
             members[0], Path(self.out_var.get() or DEFAULT_OUT)) if members else Path(self.out_var.get())))
         add("Fold" if not group.collapsed else "Unfold", lambda: self.toggle_group(group))

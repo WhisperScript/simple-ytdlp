@@ -539,7 +539,11 @@ class QueueView(QListView):
             item, part = self.target(event.pos())
             text = ""
             if item is not None:
-                if part == "more":
+                if isinstance(item, core.Group):
+                    members = self.app.group_members(item)
+                    text = (tr("Saved in") + " " + core.tilde_path(self.app.group_out_dir(
+                        members[0], self.app.out_var.get() or core.DEFAULT_OUT), 60)) if members and part == "head" else ""
+                elif part == "more":
                     text = tr("More actions (or right-click the card)")
                 elif part == "quality":
                     text = tr("Choose the quality for this download")

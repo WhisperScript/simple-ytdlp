@@ -1112,7 +1112,7 @@ class Groups(GuiCase):
         menu = app.build_group_menu(group)
         entries = labels(menu)
         self.assertEqual(entries, ["Download all", "Pause all", "Retry failed", "Quality for all", "Save in its own folder",
-                                   "Open folder", "Fold", "Clear finished", "Remove the whole group"])
+                                   "Choose folder …", "Open folder", "Fold", "Clear finished", "Remove the whole group"])
         state = {a.text(): a.isEnabled() for a in menu.actions()}
         self.assertEqual((state["Download all"], state["Pause all"], state["Retry failed"]), (True, False, False))
         quality = next(a.menu() for a in menu.actions() if a.text() == "Quality for all")
@@ -1141,6 +1141,76 @@ class Groups(GuiCase):
         other, _ = self.playlist(2, title="Another")
         self.assertFalse(other.folder, "the setting decides for new groups")
         self.assertTrue(mod.load_history()[-1]["group"] == "My Mix: best/of")
+
+    def test_a_folder_can_be_chosen_for_a_group_and_for_a_single_download(self):
+        music, special = gs.scratch_dir("music-"), gs.scratch_dir("special-")
+        group, members = self.playlist(3, title="Album")
+        out = Path(app.out_var.get())
+        with mock.patch.object(app, "pick_folder", return_value=str(music)) as pick:
+            next(a for a in app.build_group_menu(group).actions() if a.text() == "Choose folder …").trigger()
+        pick.assert_called_once()
+        self.assertEqual(group.path, str(music))
+        self.assertEqual(app.group_out_dir(members[0], out), music, "the chosen folder, not one named after the group")
+        menu = app.build_group_menu(group)
+        own = next(a for a in menu.actions() if a.text() == "Save in its own folder")
+        self.assertFalse(own.isEnabled() or own.isChecked(), "the chosen folder has the say")
+
+        dialog = dialogs.ItemDialog(app, members[1])
+        self.addCleanup(dialog.close)
+        self.assertIn("Standard", dialog.out_lbl.text())
+        with mock.patch.object(app, "pick_folder", return_value=str(special)):
+            dialog.choose_folder()
+        self.assertIn(special.name[-6:], dialog.out_lbl.text())
+        dialog.apply()
+        self.assertEqual(members[1].overrides.get("out"), str(special))
+        self.assertIn("folder", card(members[1])["full"]["meta"])
+        self.assertEqual(app.group_out_dir(members[1], out), special, "the single download's folder beats the group's")
+
+        app._save_queue()
+        self.assertEqual(Group_from(group).path, str(music), "the choice is kept for the next start")
+
+        app.start_item(members[0])
+        self.assertTrue(wait(lambda: all(it.status == "done" for it in members), 40), [it.status for it in members])
+        self.assertEqual([Path(it.path).parent for it in members], [music, special, music])
+        next(a for a in app.build_group_menu(group).actions() if a.text() == "Use the standard folder").trigger()
+        self.assertEqual((group.path, app.group_out_dir(members[0], out)), ("", out / "Album"))
+        again = dialogs.ItemDialog(app, members[1])
+        self.addCleanup(again.close)
+        again.set_folder("")
+        again.apply()
+        self.assertNotIn("out", members[1].overrides)
+
+    def test_a_subscription_keeps_its_folder_for_the_videos_to_come(self):
+        shows = gs.scratch_dir("shows-")
+        channel = {"title": "Nature Channel", "is_playlist": True, "entries": [{"url": U("old1"), "title": "Old"}]}
+        app.subscriptions.clear()
+        self.addCleanup(app.subscriptions.clear)
+        self.addCleanup(mod.save_subscriptions, [])
+        with mock.patch.object(mod, "fetch_info", lambda url, **kw: channel if "@" in url else None), \
+                mock.patch.object(app, "start_all"):
+            done = []
+            app.subscribe("https://www.youtube.com/@nature", done=done.append)
+            self.assertTrue(wait(lambda: done, 10))
+            app.open_subscriptions()
+            window = app.subs_win
+            self.addCleanup(window.close)
+            self.assertEqual(window.rows()[0][2], "Standard")
+            with mock.patch.object(app, "pick_folder", return_value=str(shows)) as pick:
+                window.choose_folder()
+                pick.assert_not_called()
+                self.assertIn("Select a subscription", app.toast_lbl.text())
+                window.tree.topLevelItem(0).setSelected(True)
+                window.choose_folder()
+            self.assertEqual((app.subscriptions[0]["out"], mod.load_subscriptions()[0]["out"]), (str(shows), str(shows)))
+            self.assertIn(shows.name[-6:], window.rows()[0][2])
+            channel["entries"] = [{"url": U("new1"), "title": "New"}, *channel["entries"]]
+            app.check_subscriptions(manual=True)
+            self.assertTrue(wait(lambda: len(app.items) == 1, 10))
+            group = next(iter(app.groups.values()))
+            self.assertEqual((group.path, app.group_out_dir(app.items[0], Path("/x"))), (str(shows), shows))
+            window.tree.topLevelItem(0).setSelected(True)
+            window.set_folder("")
+            self.assertEqual((app.subscriptions[0]["out"], group.path, window.rows()[0][2]), ("", "", "Standard"))
 
     def test_groups_stay_together_when_sorting_and_moving(self):
         single = mk(1, title="Zzz single")
@@ -1510,6 +1580,12 @@ class QualityOnTheCard(GuiCase):
         dialog.apply()
         self.assertEqual(back.overrides.get("mode"), "video360")
         app.clear_notice("restore")
+
+
+def Group_from(group):
+    """The group as the saved queue has it."""
+    saved = next(d["group"] for d in mod.load_queue() if d.get("group") and d["group"]["id"] == group.id)
+    return mod.Group.from_dict(saved)
 
 
 def core_status(item):

@@ -124,6 +124,16 @@ finished or removes the group. A playlist of a hundred songs no longer buries ev
 Groups are also filed together: their downloads go into a folder named after the playlist or channel inside your
 download folder. Switch that off for one group in its menu, or for all new ones under **Settings … → Downloads**.
 
+**A place of your own choice.** Everything normally goes to the folder at the bottom left ("Save to"). You can
+send things elsewhere:
+
+- one **group**: its **⋯** menu → **Choose folder …**
+- a **subscription**, for all videos to come: **Tools → Subscriptions …**, select it, **Choose folder …**
+  (music subscriptions into your music folder, the rest where it always goes)
+- a **single download**: **⋯ → Options … → Save to**
+
+The most specific choice wins: the download's own folder, then its group's, then the standard folder.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/groups-dark.png">
