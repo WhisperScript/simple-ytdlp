@@ -151,6 +151,8 @@ class GuiCase(unittest.TestCase):
         app.sync_mode_options()
         app.hist_filter.set("")
         app.log_filter.set("")
+        app.queue_filter.set("")
+        app._search_asked = False
         app.clear_log()
         app.select_tab(0)
         self.out = gs.scratch_dir("out-")
@@ -910,6 +912,26 @@ class SearchSortDragAndIcon(GuiCase):
         app.sort_queue("Channel")
         self.assertEqual(self.titles(), ["Bread", "Zebra", "Alpine", "Mountain"])
         self.assertIn("Sort by", app.menu_titles()["Queue"])
+
+    def test_in_a_narrow_window_the_search_field_makes_room_for_the_summary(self):
+        self.fill()
+        self.addCleanup(lambda: app.resize(920, 760))
+        with mock.patch.object(app.summary, "minimumSizeHint", lambda: win.QSize(420, 20)):   # a long summary
+            app.resize(760, 560)
+            pump(100)
+            self.assertFalse(shown(app.queue_search))
+            self.assertTrue(shown(app.sort_btn))
+            app.focus_search()
+            pump(50)
+            self.assertTrue(shown(app.queue_search), "asked for by Ctrl+F it comes back")
+            app.queue_filter.set("bread")
+            app.view.setFocus()
+            app._show_queue_tools()
+            self.assertTrue(shown(app.queue_search), "a search that is in use stays in sight")
+            app.queue_filter.set("")
+            app.resize(1300, 760)
+            pump(100)
+            self.assertTrue(shown(app.queue_search))
 
     def test_the_sort_button_next_to_the_search_does_the_same_as_the_menu(self):
         self.assertFalse(shown(app.sort_btn), "nothing to sort yet")

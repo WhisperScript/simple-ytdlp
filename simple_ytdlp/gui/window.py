@@ -63,6 +63,7 @@ class FitLabel(QLabel):
 
     def set_options(self, options: list[str]) -> None:
         self.options = options or [""]
+        self.updateGeometry()                  # the shortest text is what the label insists on, see below
         self._fit()
 
     def resizeEvent(self, event) -> None:
@@ -78,7 +79,8 @@ class FitLabel(QLabel):
             self.setText(text)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(10, super().minimumSizeHint().height())
+        # room for the shortest text: before that is cut, the things next to the label give way (the search field)
+        return QSize(self.fontMetrics().horizontalAdvance(self.options[-1]) + 2, super().minimumSizeHint().height())
 
     def sizeHint(self) -> QSize:
         return QSize(self.fontMetrics().horizontalAdvance(self.options[0]) + 2, super().sizeHint().height())
@@ -181,6 +183,7 @@ class App(QMainWindow):
         self.instance: core.InstanceLock | None = None
         self._login_busy = False
         self._hidden_since = 0.0
+        self._search_asked = False             # Ctrl+F: show the search field even where there is little room
         self._quiet_until = 0.0                # Mac: until when an activation is the start itself, see _app_state_changed
         self.settings_win = None
         self.subs_check = None
@@ -436,8 +439,10 @@ class App(QMainWindow):
         self.queue_search.setPlaceholderText("Search the queue")
         self.queue_search.setAccessibleName("Search the queue")
         self.queue_search.setClearButtonEnabled(True)
-        self.queue_search.setFixedWidth(190)
+        self.queue_search.setMinimumWidth(70)                  # it gives way to the summary in a narrow window
+        self.queue_search.setMaximumWidth(190)
         self.queue_filter.trace_add("write", self._items_changed)
+        self.queue_search.editingFinished.connect(self._search_left)
         tabs.addWidget(self.queue_search)
         tabs.addSpacing(6)
         self.sort_btn = QPushButton(tr("Sort") + "  ▾")        # the same as Queue > Sort by, where it is seen
@@ -627,11 +632,21 @@ class App(QMainWindow):
             bar = self.log_box.verticalScrollBar()
             bar.setValue(bar.maximum())
 
+    def _search_left(self) -> None:
+        if not self.queue_filter.get():
+            self._search_asked = False
+            self._show_queue_tools()
+
     def _show_queue_tools(self) -> None:
         """Search and sort sit next to the tabs while the queue is in front and has something to search or sort."""
         on_queue = self.stack.currentIndex() == 0
-        self.queue_search.setVisible(on_queue and (len(self.items) > 1 or bool(self.queue_filter.get())))
-        self.sort_btn.setVisible(on_queue and len(self.items) > 1)
+        several = len(self.items) > 1
+        self.sort_btn.setVisible(on_queue and several)
+        # In a narrow window the summary comes first: the search field steps aside (Ctrl+F still brings it up).
+        room = (self.centralWidget().width() - 36 - self.tabbar.sizeHint().width() - 28
+                - (self.sort_btn.sizeHint().width() + 6 if several else 0) - self.summary.minimumSizeHint().width())
+        wanted = bool(self.queue_filter.get()) or self._search_asked
+        self.queue_search.setVisible(on_queue and (wanted or (several and room >= 110)))
 
     def toast(self, text: str, ms: int = 3500) -> None:
         """A short message at the bottom of the list that goes away by itself (instead of a dialog)."""
@@ -654,6 +669,8 @@ class App(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "sort_btn"):
+            self._show_queue_tools()
         if self.toast_lbl.isVisible():
             self._place_toast()
 
@@ -2466,7 +2483,8 @@ class App(QMainWindow):
 
     def focus_search(self) -> None:
         self.select_tab(0)
-        self.queue_search.setVisible(True)
+        self._search_asked = True              # until it is left empty again
+        self._show_queue_tools()
         self.queue_search.setFocus()
         self.queue_search.selectAll()
 
