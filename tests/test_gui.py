@@ -1401,6 +1401,8 @@ class InGerman(GuiCase):
         self.addCleanup(mod.save_settings, settings)
         self.addCleanup(i18n.set_language, "en")
         mod.save_settings({"language": "de", "bridge": False})
+        app.save_timer.stop()
+        mod.save_queue([])                                     # not what an earlier test left in the queue
         german = win.App(tray=False)
         self.addCleanup(gs.close_app, german)
         german.resize(920, 760)
