@@ -203,7 +203,8 @@ window*).
 
 **The tray menu does more than open and quit** (on a Mac: the icon in the menu bar). It shows how far everything is,
 the speed and the running downloads - live, while the menu is open - and lets you add a link from the clipboard,
-pause and resume, check your subscriptions, and open what was downloaded recently, all without the window. A click on
+pause and resume, check your subscriptions, look for updates, and open what was downloaded recently, all without
+the window. A click on
 the "Done" notification shows the new file in its folder.
 
 Starting the program again while it runs just brings its window to the front. Choose *Quit the app* for the close button

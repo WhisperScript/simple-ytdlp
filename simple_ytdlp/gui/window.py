@@ -144,6 +144,7 @@ class Tray:
         menu.addSeparator()
         menu.addAction(tr(f"Open {APP_NAME}"), app.show_window)
         menu.addAction(tr("Settings …"), lambda: (app.show_window(), app.open_settings()))
+        self.update = menu.addAction("", app.tray_update)
         menu.addAction(tr("Quit"), app.quit_from_tray)
         for action in menu.actions():          # a Mac would take 'Settings' and 'Quit' for the program menu's
             action.setMenuRole(QAction.NoRole)
@@ -177,6 +178,8 @@ class Tray:
         self.resume.setVisible(bool(counts["paused"] or (counts["queued"] and not app.running)))
         self.pause.setVisible(bool(counts["downloading"]))
         self.check.setVisible(bool(app.subscriptions))
+        self.update.setText(tr("Update available: v{version}", version=app.found_update["version"])
+                            if app.found_update else tr("Check for updates"))
 
     @staticmethod
     def _plain(text: str) -> str:
@@ -265,6 +268,7 @@ class App(QMainWindow):
         self.setup_error = ""
         self.bridge: core.Bridge | None = None  # the local endpoint of the browser extension
         self.tray: Tray | None = None
+        self.found_update: dict | None = None  # a newer version of the program, once one was found
         self.instance: core.InstanceLock | None = None
         self._login_busy = False
         self._hidden_since = 0.0
@@ -2882,6 +2886,15 @@ class App(QMainWindow):
         if self.out_of_sight() and self.tray is not None:
             self.tray.notify("Added to the download list" if result["added"] else "Already in the download list")
 
+    def tray_update(self) -> None:
+        """The update entry of the tray menu: show the update that was found, or look for one."""
+        if self.found_update:
+            self.show_window()
+            self.show_app_update(self.found_update)
+            self.select_tab(0)
+        else:
+            self.check_app_update_manually()
+
     def recent_files(self, limit: int) -> list[dict]:
         """The newest downloads whose files are still there, each file once."""
         out, seen = [], set()
@@ -3033,13 +3046,14 @@ class App(QMainWindow):
         def work():
             found = core.check_app_update()
             if found:
-                self.ui(lambda: (self.show_app_update(found), self.select_tab(0)))
+                self.ui(lambda: (self.show_window(), self.show_app_update(found), self.select_tab(0)))
             else:
-                self.ui(lambda: self.toast(f"{APP_NAME} is up to date" if core.__version__ != "dev"
+                self.ui(lambda: self.tell(f"{APP_NAME} is up to date" if core.__version__ != "dev"
                                            else "Development version - the update check is disabled"))
         threading.Thread(target=work, daemon=True).start()
 
     def show_app_update(self, update: dict) -> None:
+        self.found_update = update
         actions = [("What's new", lambda: self.show_whats_new(update)),
                    ("Release page", lambda: webbrowser.open(update["page"]))]
         if core.can_self_update() and update["asset_url"]:

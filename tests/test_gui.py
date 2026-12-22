@@ -2149,7 +2149,7 @@ class Background(GuiCase):
             self.assertTrue(tray.start())
             self.addCleanup(tray.stop)
             entries = labels(tray.menu)
-            self.assertEqual(entries[-3:], ["Open simple-ytdlp", "Settings …", "Quit"])
+            self.assertEqual(entries[-4:], ["Open simple-ytdlp", "Settings …", "Check for updates", "Quit"])
             next(a for a in tray.menu.actions() if a.text() == "Quit").trigger()
             self.assertEqual(calls_.pop(), "quit")
             self.assertFalse(tray.icon.icon().isNull())
@@ -2178,7 +2178,7 @@ class Background(GuiCase):
         app.subscriptions.clear()
         tray, seen = self.tray_menu()
         self.assertEqual(seen(), ["No downloads", "Add link from clipboard", "Open download folder",
-                                  "Open simple-ytdlp", "Settings …", "Quit"])
+                                  "Open simple-ytdlp", "Settings …", "Check for updates", "Quit"])
         self.assertFalse(tray.status.isEnabled(), "the first line only informs")
         a, b = mk(1, "downloading", "Rock & Roll"), mk(2, "downloading", "Second " * 20)
         a.pct, a.speed, a.eta, b.pct = 64, "11.20MiB/s", "00:22", 10
@@ -2254,6 +2254,28 @@ class Background(GuiCase):
                                            "There is no link in the clipboard"])
         app.tell("In the window")
         self.assertEqual(app.toast_lbl.text(), "In the window")
+
+    def test_looking_for_updates_from_the_tray(self):
+        self.addCleanup(setattr, app, "found_update", None)
+        self.addCleanup(app.clear_notice, "update")
+        tray, seen = self.tray_menu()
+        with mock.patch.object(app, "out_of_sight", return_value=True), mock.patch.object(app, "show_window") as show:
+            tray.update.trigger()
+            self.assertTrue(wait(lambda: self.tray.notes, 10))
+            show.assert_not_called()
+            found = {"version": "9.9", "page": "https://example.invalid", "asset_url": None, "notes": ""}
+            with mock.patch.object(mod, "check_app_update", lambda: found):
+                tray.update.trigger()
+                self.assertTrue(wait(lambda: app.found_update, 10))
+            show.assert_called_once()                          # there is something to decide now
+            self.assertIn("v9.9", app.notice_shown()["text"])
+            tray.refresh()
+            self.assertIn("Update available: v9.9", seen())
+            app.clear_notice("update")
+            with mock.patch.object(app, "check_app_update_manually") as look:
+                tray.update.trigger()
+            look.assert_not_called()
+            self.assertIn("v9.9", app.notice_shown()["text"], "the notice comes back")
 
     def test_a_running_download_in_the_tray_menu_leads_to_its_card(self):
         gid = app.new_group("p:tray", "Mix", "playlist")

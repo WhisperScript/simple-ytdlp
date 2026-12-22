@@ -92,7 +92,8 @@ TEXTS = {
     # tray menu
     "Add link from clipboard": "Link aus der Zwischenablage hinzufügen",
     "Check subscriptions now": "Abos jetzt prüfen", "Recently downloaded": "Zuletzt geladen",
-    "No downloads": "Keine Downloads",
+    "No downloads": "Keine Downloads", "Check for updates": "Nach Updates suchen",
+    "Update available: v{version}": "Update verfügbar: v{version}",
 
     # folders for single downloads, groups and subscriptions
     "Choose folder …": "Ordner wählen …", "Use the standard folder": "Standardordner verwenden",
