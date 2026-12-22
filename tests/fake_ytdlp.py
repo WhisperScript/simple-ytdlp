@@ -37,8 +37,22 @@ if "--version" in args:
 
 url = args[-1]
 if work:
-    with open(os.path.join(work, "args.log"), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(args) + "\n")
+    # Several fakes run at once, and on Windows two appends can tear each other's lines: one at a time.
+    lock = os.path.join(work, "args.lock")
+    for _ in range(200):
+        try:
+            os.mkdir(lock)
+            break
+        except OSError:                            # taken (Windows also says "denied" while it is being removed)
+            time.sleep(0.01)
+    try:
+        with open(os.path.join(work, "args.log"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(args) + "\n")
+    finally:
+        try:
+            os.rmdir(lock)
+        except OSError:
+            pass
 
 
 def thumb(name):

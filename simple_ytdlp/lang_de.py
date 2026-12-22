@@ -89,6 +89,12 @@ TEXTS = {
     "Videos added as a playlist or by a subscription are saved in a folder named after it.":
         "Videos, die als Playlist oder über ein Abo dazukommen, landen in einem Ordner mit deren Namen.",
 
+    # tray menu
+    "Add link from clipboard": "Link aus der Zwischenablage hinzufügen",
+    "Check subscriptions now": "Abos jetzt prüfen", "Recently downloaded": "Zuletzt geladen",
+    "No downloads": "Keine Downloads", "Check for updates": "Nach Updates suchen",
+    "Update available: v{version}": "Update verfügbar: v{version}",
+
     # folders for single downloads, groups and subscriptions
     "Choose folder …": "Ordner wählen …", "Use the standard folder": "Standardordner verwenden",
     "Standard folder": "Standardordner", "Standard": "Standard", "Saved in": "Gespeichert in", "folder": "Ordner",
