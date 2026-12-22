@@ -1860,8 +1860,9 @@ class Background(GuiCase):
         def __init__(self):
             self.icon, self.notes, self.title = object(), [], ""
 
-        def notify(self, text):
+        def notify(self, text, click=None):
             self.notes.append(text)
+            self.click = click
 
         def set_title(self, text):
             self.title = text
@@ -2145,7 +2146,10 @@ class Background(GuiCase):
                 mock.patch.object(app, "quit_from_tray", lambda: calls_.append("quit")):
             self.assertTrue(tray.start())
             self.addCleanup(tray.stop)
-            self.assertEqual(labels(tray.menu), ["Open simple-ytdlp", "Quit"])
+            entries = labels(tray.menu)
+            self.assertEqual(entries[-3:], ["Open simple-ytdlp", "Settings …", "Quit"])
+            next(a for a in tray.menu.actions() if a.text() == "Quit").trigger()
+            self.assertEqual(calls_.pop(), "quit")
             self.assertFalse(tray.icon.icon().isNull())
             tray._activated(win.QSystemTrayIcon.Trigger)
         self.assertEqual(calls_, ["show"] if not win.IS_MAC else [], "a click opens the window (a Mac shows the menu)")
@@ -2156,6 +2160,118 @@ class Background(GuiCase):
         self.assertIsNone(tray.icon)
         tray.set_title("x")
         tray.notify("x")
+
+    def tray_menu(self):
+        """A real tray menu (without an icon) and what it shows right now."""
+        tray = win.Tray(app)
+        tray.menu = tray._build_menu()
+        self.addCleanup(tray.timer.stop)
+
+        def seen():
+            return [a.text() for a in tray.menu.actions() if a.isVisible() and not a.isSeparator()]
+        return tray, seen
+
+    def test_the_tray_menu_shows_what_is_going_on_and_offers_what_fits(self):
+        app.history.clear()
+        app.subscriptions.clear()
+        tray, seen = self.tray_menu()
+        self.assertEqual(seen(), ["No downloads", "Add link from clipboard", "Open download folder",
+                                  "Open simple-ytdlp", "Settings …", "Quit"])
+        self.assertFalse(tray.status.isEnabled(), "the first line only informs")
+        a, b = mk(1, "downloading", "Rock & Roll"), mk(2, "downloading", "Second " * 20)
+        a.pct, a.speed, a.eta, b.pct = 64, "11.20MiB/s", "00:22", 10
+        app.items.extend([a, b, mk(3), mk(4)])
+        app.running, app.batch_ids = True, {it.id for it in app.items}
+        app._items_changed()
+        tray.refresh()
+        entries = seen()
+        self.assertEqual(entries[0], "18%  ·  2 downloading · 11.2 MiB/s  ·  2 waiting")
+        self.assertEqual(entries[1], "64%  Rock && Roll  ·  11.20MiB/s  ·  00:22", "a menu eats single ampersands")
+        self.assertTrue(entries[2].startswith("10%  Second") and len(entries[2]) < 50, entries[2])
+        self.assertIn("Pause all", entries)
+        self.assertNotIn("Resume all", entries)
+        a.pct = 90                                             # while the menu is open
+        tray.refresh()
+        self.assertTrue(seen()[1].startswith("90%"))
+        a.status, b.status, app.running = "paused", "done", False
+        app._items_changed()
+        tray.refresh()
+        entries = seen()
+        self.assertIn("Resume all", entries)
+        self.assertNotIn("Pause all", entries)
+        self.assertNotIn("%", entries[1], "nothing runs: no lines for running downloads")
+        a.status = "done"
+        app._items_changed()
+        tray.refresh()
+        self.assertIn("Download all", seen())
+        app.items.extend(mk(10 + n, "downloading") for n in range(9))
+        app._items_changed()
+        tray.refresh()
+        self.assertEqual(sum("Video number" in e for e in seen()), tray.RUNNING, "the menu stays short")
+
+    def test_the_tray_menu_is_kept_up_to_date_only_while_it_is_open(self):
+        tray, _seen = self.tray_menu()
+        self.assertFalse(tray.timer.isActive())
+        tray.menu.aboutToShow.emit()
+        self.assertTrue(tray.timer.isActive())
+        tray.menu.aboutToHide.emit()
+        self.assertFalse(tray.timer.isActive())
+
+    def test_recent_files_in_the_tray_menu(self):
+        self.addCleanup(lambda: (app.history.clear(), app.refresh_history()))
+        app.history.clear()
+        for n in range(12):
+            path = self.out / f"r{n}.mp4"
+            if n != 11:
+                path.write_bytes(b"x")                         # the newest one was deleted meanwhile
+            app.history.append({"title": f"File {n}", "url": U(n), "path": str(path), "mode": "video", "time": n})
+        app.history.append(dict(app.history[10]))              # downloaded twice: listed once
+        tray, seen = self.tray_menu()
+        self.assertIn("Recently downloaded", seen())
+        self.assertEqual(labels(tray.recent), [f"File {n}" for n in range(10, 10 - tray.RECENT, -1)])
+        with mock.patch.object(mod, "open_path") as opened:
+            tray.recent.actions()[0].trigger()
+        opened.assert_called_once_with(self.out / "r10.mp4")
+        with mock.patch.object(mod, "reveal_file") as shown_file:
+            app.batch = {"ok": 1, "bad": 0}
+            with mock.patch.object(app, "power_countdown"):
+                app._batch_done()
+            self.tray.click()
+        shown_file.assert_called_once_with(self.out / "r10.mp4")
+
+    def test_a_link_is_added_from_the_tray_without_opening_the_window(self):
+        with mock.patch.object(app, "out_of_sight", return_value=True), mock.patch.object(app, "show_window") as show:
+            set_clip(U("from_tray"))
+            app.tray_paste()
+            app.tray_paste()
+            set_clip("no link here")
+            app.tray_paste()
+            show.assert_not_called()
+        self.assertEqual([it.url for it in app.items], [U("from_tray")])
+        self.assertEqual(self.tray.notes, ["Added to the download list", "Already in the download list",
+                                           "There is no link in the clipboard"])
+        app.tell("In the window")
+        self.assertEqual(app.toast_lbl.text(), "In the window")
+
+    def test_a_running_download_in_the_tray_menu_leads_to_its_card(self):
+        gid = app.new_group("p:tray", "Mix", "playlist")
+        items = [mk(n) for n in range(30)]
+        for it in items:
+            it.group = gid
+        items[25].status = "downloading"
+        app.items.extend(items)
+        app.groups[gid].collapsed = True
+        app.queue_filter.set("something else")
+        app._items_changed()
+        app.select_tab(2)
+        tray, _seen = self.tray_menu()
+        with mock.patch.object(app, "show_window") as show:
+            tray.lines[0].trigger()
+        show.assert_called_once()
+        pump(50)
+        self.assertEqual((app.tabbar.currentIndex(), app.queue_filter.get(), app.groups[gid].collapsed), (0, "", False))
+        self.assertEqual(app.selected, {items[25].id})
+        self.assertIn(items[25], app.view.visible_items())
 
     def test_settings_offer_both_choices(self):
         dialog = dialogs.SettingsDialog(app)

@@ -100,27 +100,105 @@ class HistoryRow(QTreeWidgetItem):
 
 
 class Tray:
-    """The icon in the notification area (Windows, Linux) or the menu bar (Mac) with 'Open' and 'Quit', so the
-    program can keep running after its window is closed."""
+    """The icon in the notification area (Windows, Linux) or the menu bar (Mac), so the program can keep running
+    after its window is closed. Its menu shows how the downloads are doing and does the usual things without the
+    window: add a link, pause, resume, open what was just downloaded."""
+    RUNNING, RECENT = 4, 8                     # how many running / finished downloads the menu lists
 
     def __init__(self, app):
         self.app = app
         self.icon: QSystemTrayIcon | None = None
+        self.on_click = None                   # what a click on the last notification does
 
     def start(self) -> bool:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return False
         icon = QSystemTrayIcon(theme.tray_icon(IS_MAC), self.app)
-        menu = QMenu()
-        menu.addAction(tr(f"Open {APP_NAME}"), self.app.show_window)
-        menu.addSeparator()
-        menu.addAction(tr("Quit"), self.app.quit_from_tray)
-        icon.setContextMenu(menu)
+        self.menu = self._build_menu()
+        icon.setContextMenu(self.menu)
         icon.setToolTip(APP_NAME)
         icon.activated.connect(self._activated)
+        icon.messageClicked.connect(self._message_clicked)
         icon.show()
-        self.icon, self.menu = icon, menu
+        self.icon = icon
         return True
+
+    def _build_menu(self) -> QMenu:
+        """All entries are made once; refresh() only changes their texts and hides what does not apply. That way
+        the menu can be kept up to date while it is open."""
+        app, menu = self.app, QMenu()
+        self.status = menu.addAction("")
+        self.status.setEnabled(False)
+        self.lines = []
+        for n in range(self.RUNNING):
+            self.lines.append(menu.addAction("", lambda n=n: self._show_running(n)))
+        self.running: list[Item] = []
+        menu.addSeparator()
+        menu.addAction(tr("Add link from clipboard"), app.tray_paste)
+        self.resume = menu.addAction("", app.start_all)
+        self.pause = menu.addAction(tr("Pause all"), app.pause_all)
+        self.check = menu.addAction(tr("Check subscriptions now"), lambda: app.check_subscriptions(manual=True))
+        menu.addSeparator()
+        self.recent = menu.addMenu(tr("Recently downloaded"))
+        menu.addAction(tr("Open download folder"), app.open_out_folder)
+        menu.addSeparator()
+        menu.addAction(tr(f"Open {APP_NAME}"), app.show_window)
+        menu.addAction(tr("Settings …"), lambda: (app.show_window(), app.open_settings()))
+        menu.addAction(tr("Quit"), app.quit_from_tray)
+        for action in menu.actions():          # a Mac would take 'Settings' and 'Quit' for the program menu's
+            action.setMenuRole(QAction.NoRole)
+        self.timer = QTimer(menu)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self.refresh)
+        menu.aboutToShow.connect(self._opening)
+        menu.aboutToHide.connect(self.timer.stop)
+        self._opening()
+        self.timer.stop()
+        return menu
+
+    def _opening(self) -> None:
+        self._fill_recent()
+        self.refresh()
+        self.timer.start()
+
+    def refresh(self) -> None:
+        """The part of the menu that changes while downloads run."""
+        app = self.app
+        counts = app.status_counts()
+        summary = core.summary_options(counts, app.total_speed())[0]
+        percent = f"{app.icon_percent}%  ·  " if app.icon_percent is not None else ""
+        self.status.setText(percent + summary if summary else tr("No downloads"))
+        self.running = [it for it in app.items if it.status == "downloading"][:self.RUNNING]
+        for n, action in enumerate(self.lines):
+            action.setVisible(n < len(self.running))
+            if n < len(self.running):
+                action.setText(self._running_text(self.running[n]))
+        self.resume.setText(tr("Resume all" if counts["paused"] else "Download all"))
+        self.resume.setVisible(bool(counts["paused"] or (counts["queued"] and not app.running)))
+        self.pause.setVisible(bool(counts["downloading"]))
+        self.check.setVisible(bool(app.subscriptions))
+
+    @staticmethod
+    def _plain(text: str) -> str:
+        return text.replace("&", "&&")         # in a menu a single & would underline the next letter
+
+    def _running_text(self, item: Item) -> str:
+        parts = [f"{item.pct:.0f}%  {shorten(item.title, 38)}"]
+        parts += [x for x in (item.speed, item.eta) if x and x != "Unknown"]
+        return self._plain("  ·  ".join(parts))
+
+    def _show_running(self, n: int) -> None:
+        self.app.show_window()
+        if n < len(self.running):
+            self.app.reveal_in_queue(self.running[n])
+
+    def _fill_recent(self) -> None:
+        self.recent.clear()
+        for entry in self.app.recent_files(self.RECENT):
+            path = Path(entry["path"])
+            self.recent.addAction(self._plain(shorten(entry.get("title") or path.name, 48)),
+                                  lambda path=path: core.open_path(path))
+        self.recent.menuAction().setVisible(not self.recent.isEmpty())
 
     def _activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) and not IS_MAC:
@@ -130,7 +208,12 @@ class Tray:
         if self.icon is not None:
             self.icon.setToolTip(text)
 
-    def notify(self, text: str) -> None:
+    def _message_clicked(self) -> None:
+        (self.on_click or self.app.show_window)()
+
+    def notify(self, text: str, click=None) -> None:
+        """A system notification; click: what a click on it does (default: open the window)."""
+        self.on_click = click
         if self.icon is not None and QSystemTrayIcon.supportsMessages():
             self.icon.showMessage(APP_NAME, tr(text), theme.app_icon(), 6000)
 
@@ -1142,7 +1225,7 @@ class App(QMainWindow):
                 self.tray.notify(f"{total} new video{'s' if total != 1 else ''} from your subscriptions")
             self.start_all()                               # that is the point of subscribing
         elif manual:
-            self.toast("No new videos")
+            self.tell("No new videos")
 
     # ------------------------------------------------------------ start at a set time
 
@@ -2066,16 +2149,24 @@ class App(QMainWindow):
         if ok or bad:
             summary = f"{ok} succeeded" + (f", {bad} failed" if bad else "")
             self.log("Done. " + summary)
-            self.notify("Done: " + summary)
+            self.notify("Done: " + summary, click=self.show_latest_file if ok else None)
             if ok and self.after_var.get() != "none":
                 self.power_countdown(self.after_var.get())
 
-    def notify(self, message: str) -> None:
+    def show_latest_file(self) -> None:
+        """A click on the 'Done' notification: the newest file, in its folder."""
+        latest = self.recent_files(1)
+        if latest:
+            core.reveal_file(Path(latest[0]["path"]))
+        else:
+            self.show_window()
+
+    def notify(self, message: str, click=None) -> None:
         """Announce something while the user may be elsewhere: a system notification, and the task bar entry
         (Dock icon) asks for attention."""
         try:
             if self.tray is not None and self.tray.icon is not None:
-                self.tray.notify(message)
+                self.tray.notify(message, click)
             elif IS_MAC:
                 subprocess.Popen(["osascript", "-e",
                                   f'display notification "{message}" with title "{APP_NAME}"'])
@@ -2262,13 +2353,17 @@ class App(QMainWindow):
 
     # ------------------------------------------------------------ state display
 
-    def update_state(self) -> None:
+    def status_counts(self) -> dict:
         counts = {s: 0 for s in STATUS_ORDER}
-        speed = 0.0
         for it in self.items:
             counts[it.status] += 1
-            if it.status == "downloading":
-                speed += core.parse_speed(it.speed)
+        return counts
+
+    def total_speed(self) -> float:
+        return sum(core.parse_speed(it.speed) for it in self.items if it.status == "downloading")
+
+    def update_state(self) -> None:
+        counts, speed = self.status_counts(), self.total_speed()
         self.summary.set_options(core.summary_options(counts, speed))
         self.tabbar.setTabText(0, tr("Queue") + (f" ({len(self.items)})" if self.items else ""))
 
@@ -2769,6 +2864,49 @@ class App(QMainWindow):
             self.hide_window()
         else:
             self.on_close()
+
+    def tell(self, text: str) -> None:
+        """Say something where the user is looking: in the window, or as a notification while it is hidden."""
+        if self.out_of_sight() and self.tray is not None:
+            self.tray.notify(text)
+        else:
+            self.toast(text)
+
+    def tray_paste(self) -> None:
+        """'Add link from clipboard' in the tray menu: works without opening the window."""
+        urls = core.extract_urls(self._clipboard())
+        if not urls:
+            self.tell("There is no link in the clipboard")
+            return
+        result = self.add_urls(urls)
+        if self.out_of_sight() and self.tray is not None:
+            self.tray.notify("Added to the download list" if result["added"] else "Already in the download list")
+
+    def recent_files(self, limit: int) -> list[dict]:
+        """The newest downloads whose files are still there, each file once."""
+        out, seen = [], set()
+        for h in reversed(self.history):
+            path = h.get("path")
+            if path and path not in seen and Path(path).exists():
+                seen.add(path)
+                out.append(h)
+                if len(out) == limit:
+                    break
+        return out
+
+    def reveal_in_queue(self, item: Item) -> None:
+        """Bring an item's card into view and select it (unfolding its group, dropping a search that hides it)."""
+        if item not in self.items:
+            return
+        self.select_tab(0)
+        group = self.groups.get(item.group)
+        if group is not None and group.collapsed:
+            group.collapsed = False
+        if item not in self.shown_items():
+            self.queue_filter.set("")
+        self.selected, self.anchor, self.cursor = {item.id}, item.id, item.id
+        self._items_changed()
+        self.view.scroll_to(item)
 
     def quit_from_tray(self) -> None:
         if any(it.status == "downloading" for it in self.items):

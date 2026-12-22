@@ -1023,7 +1023,7 @@ class SubscriptionHelpers(unittest.TestCase):
 class German(unittest.TestCase):
     """The German texts: every text the windows are built from has a translation, templates keep their parts."""
     CALLS = (r'(?:QLabel|QPushButton|QCheckBox|QRadioButton|heading|accent\(QPushButton)\(\s*"([^"{}]+)"',
-             r'\.toast\(\s*"([^"{}]+)"', r'set_notice\(\s*"[\w-]+",\s*"([^"{}]+)"', r'add\(\s*m,\s*"([^"{}]+)"',
+             r'\btr\(\s*"([^"{}]+)"', r'\.tell\(\s*"([^"{}]+)"', r'\.toast\(\s*"([^"{}]+)"', r'set_notice\(\s*"[\w-]+",\s*"([^"{}]+)"', r'add\(\s*m,\s*"([^"{}]+)"',
              r'\badd\(\s*"([^"{}]+)"', r'self\.(?:row|switch|line)\(\s*"([^"{}]+)"',
              r'set(?:PlaceholderText|ToolTip|AccessibleName|WindowTitle)\(\s*"([^"{}]+)"',
              r'\(\s*\("([A-Z][^"{}]+)",\s*self\.\w+\)', r'actions=\[\("([^"{}]+)"', r'addTab\(\s*"([^"{}]+)"',

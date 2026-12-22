@@ -201,6 +201,11 @@ window*).
 | **Mac** | the window hides; the program stays in the Dock and shows an icon in the menu bar | click its Dock icon, or the menu-bar icon → **Open** | **⌘Q** or the menu-bar icon → **Quit** |
 | **Linux** | the window goes to the tray (on desktops without tray icons it is minimized instead) | click the tray icon (or the window in the taskbar) | **File → Quit** or the tray menu |
 
+**The tray menu does more than open and quit** (on a Mac: the icon in the menu bar). It shows how far everything is,
+the speed and the running downloads - live, while the menu is open - and lets you add a link from the clipboard,
+pause and resume, check your subscriptions, and open what was downloaded recently, all without the window. A click on
+the "Done" notification shows the new file in its folder.
+
 Starting the program again while it runs just brings its window to the front. Choose *Quit the app* for the close button
 if you want the old behaviour (it asks first while downloads are running). *Start with the computer* uses the system's
 own mechanism - a registry entry on Windows, a Login Item (launch agent) on a Mac, an autostart entry on Linux - and can
