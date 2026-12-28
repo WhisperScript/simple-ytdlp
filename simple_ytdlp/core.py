@@ -1925,8 +1925,26 @@ class InstanceLock:
     def __init__(self, port: int = INSTANCE_PORT):
         self.port = port
         self.sock: socket.socket | None = None
-        self.on_show = lambda: None
-        self.on_quit = lambda: None
+        self._handlers: dict = {}              # request -> what to do, once the window is there (see on_request)
+        self._early: list = []                 # requests that came before that
+        self._guard = threading.Lock()
+
+    def on_request(self, show, quit_) -> None:
+        """What to do when another start wants the window, or an installer wants the program gone. The port is taken
+        before the window is built, which can take seconds: what was asked meanwhile is done now."""
+        with self._guard:
+            self._handlers = {self.SHOW: show, self.QUIT: quit_}
+            early, self._early = self._early, []
+        for request in early:
+            self._handlers[request]()
+
+    def _requested(self, request: bytes) -> None:
+        with self._guard:
+            handler = self._handlers.get(request)
+            if handler is None:
+                self._early.append(request)
+        if handler is not None:
+            handler()
 
     def ask_to_quit(self, wait: float = 20.0) -> bool:
         """Tell a running simple-ytdlp to quit (an installer does that before it replaces the files) and wait
@@ -1996,10 +2014,8 @@ class InstanceLock:
                     data = conn.recv(64)
                     if data in (self.SHOW, self.PING, self.QUIT):
                         conn.sendall(b"ok\n")
-                        if data == self.SHOW:
-                            self.on_show()
-                        elif data == self.QUIT:
-                            self.on_quit()
+                        if data != self.PING:
+                            self._requested(data)
                 except OSError:
                     pass
 
