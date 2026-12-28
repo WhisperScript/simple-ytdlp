@@ -139,7 +139,6 @@ TEXTS = {
     "That link is not a channel or playlist": "Dieser Link ist kein Kanal und keine Playlist",
     "Could not read that link - see the Log": "Der Link konnte nicht gelesen werden – siehe Protokoll",
     "No subscriptions yet": "Noch keine Abos", "No new videos": "Keine neuen Videos",
-    "The language changes the next time you start the program": "Die Sprache wechselt beim nächsten Programmstart",
     "Copied to the clipboard - paste it into your bug report":
         "In die Zwischenablage kopiert – füge es in deinen Fehlerbericht ein",
     "Added to the download list": "Zur Download-Liste hinzugefügt",
@@ -185,7 +184,7 @@ TEXTS = {
     "Filter the log": "Protokoll filtern", "Copy": "Kopieren", "Clear": "Leeren",
 
     # playlist window
-    "Select videos": "Videos auswählen", "Videos of the playlist": "Videos der Playlist", "All": "Alle",
+    "Select videos": "Videos auswählen", "Videos of the playlist": "Videos der Playlist", "All": "Alle", "Nothing": "Keine",
 
     # item options
     "Download options": "Download-Optionen", "Download as": "Laden als",
@@ -214,7 +213,6 @@ TEXTS = {
     "System follows the light or dark setting of your computer.":
         "„System“ folgt der Hell-/Dunkel-Einstellung deines Computers.",
     "Language": "Sprache", "Same as the computer": "Wie der Computer",
-    "Takes effect the next time the program starts.": "Wirkt beim nächsten Programmstart.",
     "Start with the computer": "Mit dem Computer starten",
     "Starts quietly in the background when you log in.": "Startet beim Anmelden unauffällig im Hintergrund.",
     "When I close the window": "Wenn ich das Fenster schließe",
@@ -263,6 +261,9 @@ TEXTS = {
         "Wähle ein Profil, um es zu laden. Gib einen neuen Namen ein und drücke „Speichern“, um die aktuellen "
         "Einstellungen (Qualität, Ordner und alles hier) darunter abzulegen.",
     "Close": "Schließen",
+    "Music tags and square cover": "Musik-Tags und quadratisches Cover",
+    "MP3, M4A and Opus files get artist, album and track number (a playlist counts as an album).":
+        "MP3-, M4A- und Opus-Dateien bekommen Interpret, Album und Titelnummer (eine Playlist zählt als Album).",
 
     # subscriptions
     "Subscriptions": "Abos", "Subscribe": "Abonnieren", "Looking …": "Prüfe …", "Check now": "Jetzt prüfen",
@@ -272,6 +273,31 @@ TEXTS = {
     "when the program starts and every few hours while it runs.":
         "Neue Videos dieser Kanäle und Playlists landen von selbst in der Warteschlange und werden geladen – "
         "geprüft wird beim Programmstart und alle paar Stunden, solange das Programm läuft.",
+
+    "Keep": "Behalten", "Keeps": "Behält", "How many videos to keep": "Wie viele Videos behalten werden",
+    "All videos": "Alle Videos", "The newest {n}": "Die neuesten {n}", "{n} newest": "{n} neueste",
+    "Skip Shorts": "Shorts überspringen", "Skip live streams": "Livestreams überspringen",
+    "no Shorts": "keine Shorts", "no live streams": "keine Livestreams",
+    "YouTube Shorts, and YouTube videos of up to a minute": "YouTube-Shorts und YouTube-Videos bis zu einer Minute",
+    "Live streams and their recordings; premieres are still downloaded":
+        "Livestreams und ihre Aufzeichnungen; Premieren werden weiterhin geladen",
+    "When a new video has been downloaded, the oldest one goes to the trash. Only files this subscription downloaded "
+    "are touched.":
+        "Wenn ein neues Video geladen wurde, kommt das älteste in den Papierkorb. Angefasst werden nur Dateien, die "
+        "dieses Abo geladen hat.",
+    "Keep only the newest videos": "Nur die neuesten Videos behalten",
+    "Only the newest {n} videos are kept: whenever a new one has been downloaded, the oldest one is moved to the "
+    "trash.\n\nOnly files this subscription downloads are touched, nothing else in the folder.":
+        "Es werden nur die neuesten {n} Videos behalten: Sobald ein neues geladen wurde, kommt das älteste in den "
+        "Papierkorb.\n\nAngefasst werden nur Dateien, die dieses Abo lädt, sonst nichts in dem Ordner.",
+    "Files that go to the trash right now: {n}": "Dateien, die jetzt sofort in den Papierkorb kommen: {n}",
+    "Left out - it is a live stream": "Ausgelassen – es ist ein Livestream",
+
+    # choosing the videos of a playlist
+    "downloaded": "geladen", "file is missing": "Datei fehlt", "in the queue": "in der Warteschlange",
+    "Only what is missing": "Nur was fehlt", "{new} of {total} videos are new": "{new} von {total} Videos sind neu",
+    "{n} downloaded already": "{n} schon geladen", "{n} whose file is missing": "{n}, deren Datei fehlt",
+    "{n} failed": "{n} fehlgeschlagen", "{n} in the queue": "{n} in der Warteschlange",
 
     # about
     "A friendly graphical front end for yt-dlp.": "Eine freundliche Oberfläche für yt-dlp.",

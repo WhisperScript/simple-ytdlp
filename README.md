@@ -107,6 +107,10 @@ Paste a playlist link and a list opens first. Untick the videos you don't want, 
 (A link to a single video that happens to be part of a playlist only downloads that video. Turn off
 "Single video only" in the settings if you want the whole playlist then.)
 
+**Paste the same playlist again** to bring your copy up to date: the list then shows what you have already, what is
+new and which files have gone missing, and only the new and missing ones are ticked. They join the playlist's group
+and folder.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/playlist-dark.png">
@@ -217,7 +221,8 @@ also be undone there.
 Every waiting download has a small quality button on its card. It shows what you will really get - **1080p**, **4K**,
 **MP3** - and its menu offers only what this video actually has, with the approximate size of each choice. An old
 clip that exists in 480p at most is not offered in 4K. The size also shows next to "Waiting", so you know what is
-coming before you start. Picking something there changes this one download; everything else follows the Video / Audio
+coming before you start. For the videos of a playlist this is looked up in the background, one after the other, so
+the real resolutions appear on the cards after a moment. Picking something there changes this one download; everything else follows the Video / Audio
 and quality setting at the top.
 
 ### Subscribe to channels and playlists
@@ -227,6 +232,19 @@ videos are added to the queue and downloaded by themselves - in the format that 
 What is there already is not downloaded; only what appears later. The app looks when it starts and every few hours
 while it runs (it keeps running in the background, see below).
 
+Select a subscription to set its own rules below the list:
+
+- **Keep** all videos (the default) or only the newest 5, 10, 20 or 50. With a limit, the oldest video goes to the
+  **trash** whenever a new one has been downloaded. Only files that this subscription downloaded itself (since v3.6)
+  are ever touched, and nothing is deleted for good.
+- **Skip Shorts** and **Skip live streams** leave those out.
+
+### Music with proper tags
+
+MP3, M4A and Opus files get artist, title, album and track number and a square cover, so music players sort them
+properly. If a video does not name an album, the playlist it was added from counts as the album and its place in it as
+the track number. Switch it off under **Settings … → Video and audio**.
+
 ### More
 
 - **Search and sort:** with more than one download a search field and a **Sort** button appear above the list
@@ -234,7 +252,7 @@ while it runs (it keeps running in the background, see below).
   top; choosing the same order again turns it round. In the History, click a column title to sort by it.
 - **Drag the file out:** drag a finished card into a folder, a chat or an editor to use the file right away.
 - **Progress at a glance:** while downloads run, the icon in the Dock or task bar carries a progress bar.
-- **In your language:** English or German - follows your computer, or choose under **Settings … → General → Language**.
+- **In your language:** English or German - follows your computer, or choose under **Settings … → General → Language** (no restart needed).
 - **Drag and drop:** drag a link, some text with links, or a `.txt` list / internet shortcut onto the window.
 - **Plays everywhere:** by default videos are saved as MP4 (H.264 + AAC when the website offers them), so they
   open on phones, TVs and in QuickTime. Turn it off in the settings if you prefer the original format.
@@ -498,7 +516,8 @@ main window and what happens in it), `queue.py` (the painted download cards), `d
 light/dark, icon).
 
 Texts are written in English in the code. `simple_ytdlp/i18n.py` puts them into the chosen language: finished windows
-are translated as a whole (`theme.localize`), texts with changing parts are templates (`tr("{n} links", n=3)`) or
+are translated as a whole (`theme.localize`; each widget remembers its English text, so the language can change while
+the program runs), texts with changing parts are templates (`tr("{n} links", n=3)`) or
 matched by the patterns in `simple_ytdlp/lang_de.py`, the German table. A test checks that every text the windows
 are built from is in that table.
 

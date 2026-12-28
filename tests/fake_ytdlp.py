@@ -10,6 +10,7 @@ URL keywords
     fail         "private video" error (not worth a retry)
     flakyN       the first N runs stop with a network error halfway, later runs continue from the partial file
     multilineN   like flakyN, but the error text comes on the line after "ERROR:" (as yt-dlp sometimes prints it)
+    badcover     fails as long as a cover is asked for
     notfound     "HTTP Error 404" after an empty "ERROR:" line
 
 Environment
@@ -136,6 +137,9 @@ def run_download():
 
     if "fail" in url:
         emit("ERROR: [youtube] xyz: Video unavailable. This video is private")
+        sys.exit(1)
+    if "badcover" in url and "--embed-thumbnail" in args:
+        emit("ERROR: Preprocessing: Conversion failed!")
         sys.exit(1)
     if "notfound" in url:
         emit("ERROR:")

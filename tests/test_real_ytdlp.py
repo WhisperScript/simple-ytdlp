@@ -4,6 +4,7 @@ They cover what the download command line promises: "video and audio in one go" 
 yt-dlp (pip install yt-dlp) and an ffmpeg (system or pip install imageio-ffmpeg) are available.
 """
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -90,6 +91,47 @@ class RealYtdlp(unittest.TestCase):
         args = mod.build_args("video", out, archive=False, compat=True)
         self.assertEqual(mod.download([url], args, out, log=lambda m: None), (1, 0))
         self.assertEqual([p.suffix for p in out.iterdir() if p.is_file()], [".mp4"])
+
+    def test_music_gets_tags_and_a_square_cover_and_a_bad_cover_costs_nothing(self):
+        out = WORK / "music"
+        url = self.serve("song.mp4", 3)
+        cover = WORK / "cover.jpg"
+        ffmpeg = mod.find_ffmpeg()[0]
+        subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:s=640x360", "-frames:v", "1",
+                        str(cover)], check=True)
+        server = RangeServer(cover)
+        self.addCleanup(server.close)
+        info = WORK / "song.json"
+        info.write_text(json.dumps({"id": "s", "title": "Some Song", "ext": "mp4", "url": url, "extractor": "generic",
+                                    "webpage_url": url, "uploader": "Band - Topic", "thumbnail": server.url,
+                                    "thumbnails": [{"url": server.url, "id": "0"}]}), encoding="utf-8")
+        album = {"title": "Best: of 100%", "artist": "Band", "track": 7}
+
+        def run(folder, cover=True, broken=False):
+            args = mod.build_args("mp3", folder, tags=True, album=album, cover=cover)
+            if broken:
+                args = [a.replace("min(iw,ih)", "nonsense(iw)") for a in args]
+            base, args = mod.prepare_command(args, lambda m: None)
+            lines = []
+            rc = mod._stream(base + args + ["--load-info-json", str(info)], lines.append)
+            return rc, "\n".join(lines)
+
+        rc, log = run(out)
+        self.assertEqual(rc, 0, log)
+        text = probe(out / "Some Song.mp3")
+        for tag in (r"artist\s+: Band\s*$", r"album\s+: Best: of 100%\s*$", r"album_artist\s+: Band\s*$", r"track\s+: 7\s*$",
+                    r"title\s+: Some Song\s*$"):
+            self.assertRegex(text, "(?m)" + tag)
+        self.assertIn("360x360", text)
+        self.assertEqual([p.name for p in out.iterdir()], ["Some Song.mp3"], "no picture is left behind")
+
+        out = WORK / "music-broken"
+        rc, log = run(out, broken=True)
+        self.assertNotEqual(rc, 0)
+        self.assertRegex(next(ln for ln in log.splitlines() if ln.startswith("ERROR")), mod.COVER_ERROR_RE)
+        rc, log = run(out, cover=False)
+        self.assertEqual(rc, 0, log)
+        self.assertIn("Best: of 100%", probe(out / "Some Song.mp3"))
 
     def test_an_exact_cut_with_a_file_name_template(self):
         out = WORK / "cut"

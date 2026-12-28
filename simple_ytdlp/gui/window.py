@@ -14,7 +14,7 @@ import traceback
 import webbrowser
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QFile, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -127,6 +127,13 @@ class Tray:
         """All entries are made once; refresh() only changes their texts and hides what does not apply. That way
         the menu can be kept up to date while it is open."""
         app, menu = self.app, QMenu()
+        self.texts: list = []                  # (menu entry, its English text) for a change of the language
+
+        def add(text: str, fn) -> QAction:
+            action = menu.addAction(tr(text), fn)
+            self.texts.append((action, text))
+            return action
+
         self.status = menu.addAction("")
         self.status.setEnabled(False)
         self.lines = []
@@ -134,18 +141,19 @@ class Tray:
             self.lines.append(menu.addAction("", lambda n=n: self._show_running(n)))
         self.running: list[Item] = []
         menu.addSeparator()
-        menu.addAction(tr("Add link from clipboard"), app.tray_paste)
+        add("Add link from clipboard", app.tray_paste)
         self.resume = menu.addAction("", app.start_all)
-        self.pause = menu.addAction(tr("Pause all"), app.pause_all)
-        self.check = menu.addAction(tr("Check subscriptions now"), lambda: app.check_subscriptions(manual=True))
+        self.pause = add("Pause all", app.pause_all)
+        self.check = add("Check subscriptions now", lambda: app.check_subscriptions(manual=True))
         menu.addSeparator()
         self.recent = menu.addMenu(tr("Recently downloaded"))
-        menu.addAction(tr("Open download folder"), app.open_out_folder)
+        self.texts.append((self.recent.menuAction(), "Recently downloaded"))
+        add("Open download folder", app.open_out_folder)
         menu.addSeparator()
-        menu.addAction(tr(f"Open {APP_NAME}"), app.show_window)
-        menu.addAction(tr("Settings …"), lambda: (app.show_window(), app.open_settings()))
+        add(f"Open {APP_NAME}", app.show_window)
+        add("Settings …", lambda: (app.show_window(), app.open_settings()))
         self.update = menu.addAction("", app.tray_update)
-        menu.addAction(tr("Quit"), app.quit_from_tray)
+        add("Quit", app.quit_from_tray)
         for action in menu.actions():          # a Mac would take 'Settings' and 'Quit' for the program menu's
             action.setMenuRole(QAction.NoRole)
         self.timer = QTimer(menu)
@@ -156,6 +164,11 @@ class Tray:
         self._opening()
         self.timer.stop()
         return menu
+
+    def retranslate(self) -> None:
+        for action, text in self.texts:
+            action.setText(tr(text))
+        self.refresh()
 
     def _opening(self) -> None:
         self._fill_recent()
@@ -231,6 +244,9 @@ class App(QMainWindow):
 
     NOTICE_ORDER = ("setup-error", "setup", "disk", "schedule", "restore", "update", "background", "installer")
     STALL_SECONDS = 1.5
+    # The resolutions of playlist videos are looked up one by one: a pause (ms) between two lookups, and a long rest
+    # when several fail in a row - the site probably wants to be left alone.
+    FORMATS_PAUSE, FORMATS_REST, FORMATS_FAILURES = 2500, 10 * 60 * 1000, 3
     _call = Signal(object)                     # carries a function from a worker thread to the window's thread
 
     def __init__(self, background: bool = False, tray: bool = True):
@@ -263,6 +279,8 @@ class App(QMainWindow):
         self.subscriptions = core.load_subscriptions()
         self.subs_win = None
         self._subs_checking = False
+        self._formats_loading = False
+        self._formats_failed = 0               # how many lookups in a row have failed
         self.start_at = None                   # when the queue starts by itself (Queue > Start at ...)
         self._power_win = None
         self.setup_error = ""
@@ -360,6 +378,7 @@ class App(QMainWindow):
         self.clip_timer.setInterval(1000)
         self.clip_timer.timeout.connect(self._watch_clipboard)
         self.schedule_timer = single(15000, self._schedule_tick)
+        self.formats_timer = single(self.FORMATS_PAUSE, self._load_next_formats)
         self.subs_timer = QTimer(self)             # looks every few minutes whether a check is due
         self.subs_timer.setInterval(5 * 60 * 1000)
         self.subs_timer.timeout.connect(self.check_subscriptions)
@@ -407,6 +426,24 @@ class App(QMainWindow):
         if self.theme_mode.get() == "system":
             self.apply_theme(self._resolve_theme())
 
+    # ------------------------------------------------------------ language
+
+    def change_language(self) -> None:
+        """Put everything that is on screen into the language chosen in the settings."""
+        set_language(self.language_var.get())
+        for thing, text in self.menu_texts:
+            thing.setTitle(tr(text)) if isinstance(thing, QMenu) else thing.setText(tr(text))
+        theme.localize(self)                   # (this window and its dialogs)
+        self.sort_btn.setText(tr("Sort") + "  ▾")
+        self._update_folder_label()
+        self._render_notice()
+        self._refresh_subs_win()
+        self.refresh_history()
+        self.view.refresh_rows()
+        self.update_state()
+        if self.tray is not None and self.tray.icon is not None:
+            self.tray.retranslate()
+
     # ------------------------------------------------------------ layout
 
     def _init_vars(self, cfg: dict) -> None:
@@ -422,6 +459,7 @@ class App(QMainWindow):
         self.hist_filter, self.log_filter, self.queue_filter = Var(""), Var(""), Var("")
         self.subs_var = Var(bool(cfg.get("subs", False)))
         self.thumb_var = Var(bool(cfg.get("thumb", False)))
+        self.tags_var = Var(bool(cfg.get("tags", True)))                   # music tags and a square cover
         self.arch_var = Var(bool(cfg.get("archive", True)))
         self.group_folder_var = Var(bool(cfg.get("group_folder", True)))   # playlists get a folder of their own
         self.uploader_var = Var(bool(cfg.get("uploader", False)))
@@ -495,6 +533,7 @@ class App(QMainWindow):
         self.quality_combo = QComboBox()
         self.quality_combo.setAccessibleName("Quality")
         self.quality_combo.setMinimumWidth(140)
+        self.quality_combo.setProperty("translated-values", True)
         self.quality_combo.currentIndexChanged.connect(self._quality_picked)
         bar.addWidget(self.quality_combo)
         bar.addSpacing(18)
@@ -540,8 +579,10 @@ class App(QMainWindow):
         self.sort_btn.setAccessibleName("Sort the queue")
         self.sort_btn.setToolTip("Put the downloads in order - they start from the top")
         self.sort_menu = QMenu(self.sort_btn)
+        self.menu_texts: list = []             # (menu or entry, its English text) for a change of the language
         for name in self.SORT_KEYS:
-            self.sort_menu.addAction(tr(name), lambda name=name: self.sort_queue(name))
+            action = self.sort_menu.addAction(tr(name), lambda name=name: self.sort_queue(name))
+            self.menu_texts.append((action, name))
         self.sort_btn.setMenu(self.sort_menu)
         tabs.addWidget(self.sort_btn)
         self.summary = muted(FitLabel())
@@ -599,6 +640,7 @@ class App(QMainWindow):
         page.setContentsMargins(0, 10, 0, 0)
         self.queue_pages = page
         self.view = QueueView(self)
+        self.view.verticalScrollBar().valueChanged.connect(lambda _value: self.schedule_formats())
         page.addWidget(self.view)
         self.empty = QWidget()                 # shown instead of the list while it is empty (also the first-run screen)
         box = QVBoxLayout(self.empty)
@@ -766,8 +808,7 @@ class App(QMainWindow):
 
     def set_notice(self, key: str, text: str, *, actions=(), busy: bool = False, dismiss: bool = True) -> None:
         """A bar above the list for things that need attention (setup, update). One shows at a time."""
-        self.notices[key] = {"text": tr(text), "actions": [(tr(label), fn) for label, fn in actions], "busy": busy,
-                             "dismiss": dismiss}
+        self.notices[key] = {"text": text, "actions": list(actions), "busy": busy, "dismiss": dismiss}
         self._render_notice()
 
     def clear_notice(self, key: str) -> None:
@@ -781,7 +822,7 @@ class App(QMainWindow):
         if not keys:
             return None
         n = self.notices[keys[0]]
-        return {"key": keys[0], "text": n["text"], "actions": [label for label, _fn in n["actions"]]}
+        return {"key": keys[0], "text": tr(n["text"]), "actions": [tr(label) for label, _fn in n["actions"]]}
 
     def _render_notice(self) -> None:
         while self.notice_row.count():
@@ -794,7 +835,7 @@ class App(QMainWindow):
             self._update_empty()
             return
         key, n = shown["key"], self.notices[shown["key"]]
-        label = QLabel(n["text"])
+        label = QLabel(shown["text"])
         label.setWordWrap(True)
         self.notice_row.addWidget(label, 1)
         if n["busy"]:
@@ -804,13 +845,13 @@ class App(QMainWindow):
             bar.setFixedWidth(90)
             self.notice_row.addWidget(bar)
         for caption, command in n["actions"]:
-            button = QPushButton(caption)
+            button = QPushButton(tr(caption))
             button.clicked.connect(lambda _=False, command=command: command())
             self.notice_row.addWidget(button)
         if n["dismiss"]:
             close = QPushButton("✕")
             close.setProperty("quiet", True)
-            close.setAccessibleName("Dismiss")
+            close.setAccessibleName(tr("Dismiss"))
             close.clicked.connect(lambda: self.clear_notice(key))
             self.notice_row.addWidget(close)
         self.notice.show()
@@ -930,7 +971,7 @@ class App(QMainWindow):
     def collect_options(self) -> dict:
         """The download settings of the main window (also what a profile stores)."""
         return {"mode": self.mode_key(), "out": self.out_var.get(), "cookies": self.cookies(),
-                "subs": self.subs_var.get(), "thumb": self.thumb_var.get(),
+                "subs": self.subs_var.get(), "thumb": self.thumb_var.get(), "tags": self.tags_var.get(),
                 "archive": self.arch_var.get(), "uploader": self.uploader_var.get(),
                 "single": self.single_var.get(), "also_audio": self.also_var.get(),
                 "sponsorblock": self.sponsor_var.get(), "chapters": self.chapters_var.get(),
@@ -948,7 +989,7 @@ class App(QMainWindow):
             self._update_folder_label()
         self.cookie_var.set(d.get("cookies") or NO_BROWSER)
         self.also_var.set(d.get("also_audio") or ALSO_AUDIO_NONE)
-        for var, key in ((self.subs_var, "subs"), (self.thumb_var, "thumb"), (self.arch_var, "archive"),
+        for var, key in ((self.subs_var, "subs"), (self.thumb_var, "thumb"), (self.tags_var, "tags"), (self.arch_var, "archive"),
                          (self.uploader_var, "uploader"), (self.single_var, "single"),
                          (self.sponsor_var, "sponsorblock"), (self.chapters_var, "chapters"),
                          (self.compat_var, "compat")):
@@ -1178,6 +1219,62 @@ class App(QMainWindow):
             self.ui(apply)
         threading.Thread(target=work, daemon=True, name="subscribe").start()
 
+    def subscriptions_of(self, urls) -> list[dict]:
+        return [s for s in self.subscriptions if s["url"] in urls]
+
+    def set_subscription_rule(self, urls, name: str, value) -> None:
+        for sub in self.subscriptions_of(urls):
+            sub[name] = value
+        core.save_subscriptions(self.subscriptions)
+
+    def set_subscription_keep(self, urls, n: int, parent=None) -> bool:
+        """Keep only the newest n videos of these subscriptions (0: all). As that throws files away, it is asked
+        first; the files go to the trash, never further."""
+        subs = self.subscriptions_of(urls)
+        if n and subs:
+            now = sum(len(core.surplus_files({**s, "keep": n}, [o for o in self.subscriptions if o is not s]))
+                      for s in subs)
+            text = tr("Only the newest {n} videos are kept: whenever a new one has been downloaded, the oldest one is "
+                      "moved to the trash.\n\nOnly files this subscription downloads are touched, nothing else in the "
+                      "folder.", n=n)
+            if now:
+                text += "\n\n" + tr("Files that go to the trash right now: {n}", n=now)
+            if not self.ask("Keep only the newest videos", text, parent=parent):
+                return False
+        self.set_subscription_rule(urls, "keep", n)
+        for sub in subs:
+            self._clear_surplus(sub)
+        return True
+
+    def _subscription_file(self, item: Item) -> None:
+        """A download of a subscription is finished: note its file, clear away what is too much."""
+        sub = next((s for s in self.subscriptions if item.group == "s:" + core.url_key(s["url"])), None)
+        if sub is not None and item.path:
+            core.remember_file(sub, item.url, item.path)
+            self._clear_surplus(sub)
+            core.save_subscriptions(self.subscriptions)
+
+    def _clear_surplus(self, sub: dict) -> None:
+        """Move the oldest files of a subscription that keeps only so many to the trash. If the system refuses,
+        they stay where they are."""
+        for entry in core.surplus_files(sub, self.subscriptions):
+            name = Path(entry["path"]).name
+            if self.trash(entry["path"]):
+                for extra in core.files_with(entry["path"])[1:]:
+                    self.trash(str(extra))
+                sub["files"] = [f for f in sub["files"] if f is not entry]
+                self.log(f"Subscription '{sub.get('title')}': '{name}' moved to the trash "
+                         f"(keeps the newest {core.keep_limit(sub)}).")
+                self.refresh_history()
+            else:
+                self.log(f"Subscription '{sub.get('title')}': '{name}' could not be moved to the trash, it stays.")
+        core.save_subscriptions(self.subscriptions)
+
+    @staticmethod
+    def trash(path: str) -> bool:
+        result = QFile.moveToTrash(path)
+        return bool(result[0] if isinstance(result, tuple) else result)
+
     def unsubscribe(self, urls) -> None:
         self.subscriptions = [s for s in self.subscriptions if s["url"] not in urls]
         core.save_subscriptions(self.subscriptions)
@@ -1215,11 +1312,16 @@ class App(QMainWindow):
                 self.log(f"Subscription '{sub.get('title') or sub['url']}': could not be checked.")
                 sub["checked"] = time.time()               # try again at the next round, not every five minutes
                 continue
-            fresh = core.unseen_entries(sub, info.get("entries") or [])
+            new = core.unseen_entries(sub, info.get("entries") or [])
+            fresh = core.wanted_entries(sub, new)
+            if len(new) > len(fresh):
+                self.log(f"Subscription '{sub.get('title')}': {len(new) - len(fresh)} new video(s) left out "
+                         f"({core.subscription_rules(sub)}).")
             if fresh:
                 gid = self.new_group("s:" + core.url_key(sub["url"]), sub.get("title") or sub["url"], "subscription")
                 self.groups[gid].path = sub.get("out") or self.groups[gid].path
-                result = self.add_urls([e["url"] for e in fresh], mode=sub.get("mode", ""), group=gid)
+                result = self.add_urls([e["url"] for e in fresh], mode=sub.get("mode", ""), group=gid,
+                                       no_live=bool(sub.get("no_live")))
                 total += result["added"]
                 self.log(f"Subscription '{sub.get('title')}': {len(fresh)} new video(s), {result['added']} added.")
         core.save_subscriptions(self.subscriptions)
@@ -1381,12 +1483,14 @@ class App(QMainWindow):
             return ""
         return (self.name_var.get().strip() or "%(title)s") + f" [{core.quality_label(mode)}]"
 
-    def add_urls(self, urls: list[str], again: bool = False, mode: str = "", group: str = "") -> dict:
+    def add_urls(self, urls: list[str], again: bool = False, mode: str = "", group: str = "",
+                 no_live: bool = False) -> dict:
         """Queue links. A video is in the list once per format: adding it again jumps to its card (a failed or
         cancelled one is retried; a finished one whose file is gone is downloaded again). A video that History
         has in this format, file still there, is skipped while 'Skip already downloaded' is on.
         again=True (History > Download again) replaces a finished card. mode: a format other than the one
-        selected in the window (the browser extension's 'audio only'). Returns the counts."""
+        selected in the window (the browser extension's 'audio only'). no_live: skip what turns out to be a live
+        stream or its recording. Returns the counts."""
         self.select_tab(0)
         window_mode = self.mode_key()
         mode = mode if mode in MODES else window_mode
@@ -1412,6 +1516,8 @@ class App(QMainWindow):
             item.group = group
             if mode != window_mode:
                 item.overrides["mode"] = mode
+            if no_live:
+                item.overrides["no_live"] = True
             name = self._name_for_other_format(vkey, mode)
             if name:
                 item.overrides["name"] = name
@@ -1480,36 +1586,50 @@ class App(QMainWindow):
         if item.removed:
             return
         if info and info["is_playlist"] and info["entries"]:
-            at = self.items.index(item)
+            at, mode = self.items.index(item), self.mode_key()
             self._drop([item])
+            self._mark_known(info["entries"], mode)
             chosen = self._pick_playlist(info)
             if chosen:
-                subs, mode, have = [], self.mode_key(), {it.key for it in self.items}
-                skipped = 0
+                subs, retry, skipped = [], [], 0
+                have = {it.key: it for it in self.items}
+                album = core.album_tag(info) if len(info["entries"]) > 1 else {}
                 for e in chosen:
                     sub = Item(e["url"])
                     sub.added_mode = mode
-                    if sub.key in have or (self.arch_var.get() and self._downloaded_before(sub.vkey, mode)):
+                    old = have.get(sub.key)
+                    if old is not None and old.status in ("failed", "cancelled"):
+                        retry.append(old)
+                        continue
+                    if old is not None and old.finished and old in self.items:
+                        self._drop([old])                  # its file is gone, or it was ticked all the same
+                    elif old is not None or (e["state"] == "done" and self.arch_var.get()
+                                             and len(info["entries"]) == 1):
                         skipped += 1                       # already in the list, or downloaded before
                         continue
                     name = self._name_for_other_format(sub.vkey, mode)
                     if name:
                         sub.overrides["name"] = name
-                    have.add(sub.key)
+                    have[sub.key] = sub
+                    sub.album = {**album, "track": e["index"]} if album else {}
                     sub.title = e["title"]
                     sub.uploader = e.get("uploader") or info["uploader"]
                     sub.duration = e.get("duration")
                     sub.status = "queued"
                     sub.thumb_url = e.get("thumbnail", "")
                     subs.append(sub)
-                if len(subs) > 1:                          # several videos: they stay together as a group
-                    gid = self.new_group("p:" + core.url_key(item.url), info["title"], "playlist")
+                gid = "p:" + core.url_key(item.url)
+                # Several videos stay together as a group - and so does the one that was missing from a playlist.
+                if len(subs) > 1 or gid in self.groups or any(e["state"] != "new" for e in info["entries"]):
+                    self.new_group(gid, info["title"], "playlist")
                     for sub in subs:
                         sub.group = gid
                 at = min(at, len(self.items))
                 self.items[at:at] = subs                   # where the placeholder was
                 self.log(f"Playlist '{info['title']}': {len(subs)} videos added"
                          + (f", {skipped} skipped (already there)." if skipped else "."))
+                self._items_changed()
+                self.retry_items(retry)
             self._items_changed()
             self._autostart()
             return
@@ -1519,15 +1639,85 @@ class App(QMainWindow):
             item.duration = info["duration"]
             item.live = info.get("live", False)
             item.heights, item.sizes = info.get("heights") or [], info.get("sizes") or {}
+            item.formats_asked = True
             item.thumb_url = info["thumbnail"]
             item.thumb = QPixmap.fromImage(thumb) if thumb is not None else None
             item.thumb_state = "done" if thumb is not None else "failed"
         else:
-            item.uploader = tr("No preview available - will still try to download")
+            item.uploader = core.NO_PREVIEW
         item.status = "queued"
         self.view.touch(item)
         self.update_state()
         self._autostart()
+
+    def _mark_known(self, entries: list[dict], mode: str) -> None:
+        """Note for each video of a playlist its place in it and what became of it so far ("state", see
+        PlaylistDialog)."""
+        files = core.downloaded_files(self.history, mode)
+        queued = {it.key: it for it in self.items}
+        for n, e in enumerate(entries, 1):
+            vkey = core.url_key(e["url"])
+            item, there = queued.get(f"{vkey}|{mode}"), files.get(vkey)
+            if item is not None and item.status in ("failed", "cancelled"):
+                state = "failed"
+            elif item is not None and not item.finished:
+                state = "queued"
+            elif there or (item is not None and self._file_exists(item)):
+                state = "done"
+            else:
+                state = "new" if there is None and item is None else "missing"
+            e["index"], e["state"] = n, state
+
+    # -- the resolutions of playlist videos (a playlist only tells their titles)
+
+    def _next_without_formats(self) -> "Item | None":
+        """The video whose formats are looked up next: one that is on screen, or - while nothing is downloading -
+        the next one that waits as a video (audio is the same for all)."""
+        def lacks(it: Item) -> bool:
+            return it.status == "queued" and not it.heights and not it.formats_asked and not it.live
+
+        on_screen = self.isVisible() and self.stack.currentIndex() == 0 and self.items
+        for it in self.view.visible_items() if on_screen else ():
+            if lacks(it):
+                return it
+        if any(it.status == "downloading" for it in self.items):
+            return None
+        return next((it for it in self.items if lacks(it) and it.wanted_mode not in AUDIO_MODES), None)
+
+    def schedule_formats(self) -> None:
+        if not (self._formats_loading or self._closing or self.formats_timer.isActive()) \
+                and self.tools_ready.is_set() and self._next_without_formats() is not None:
+            resting = self._formats_failed >= self.FORMATS_FAILURES
+            self.formats_timer.start(self.FORMATS_REST if resting else self.FORMATS_PAUSE)
+
+    def _load_next_formats(self) -> None:
+        item = None if self._closing or self._formats_loading else self._next_without_formats()
+        if item is None:
+            return
+        self._formats_loading = item.formats_asked = True
+        self.jobs.submit(2, self._formats_job, item, self.cookies())
+
+    def _formats_job(self, item: Item, cookies: str) -> None:
+        info = None
+        try:
+            if not item.removed:
+                info = core.fetch_info(item.url, no_playlist=True, cookies_browser=cookies)
+        finally:
+            self.ui(lambda: self._formats_loaded(item, info))
+
+    def _formats_loaded(self, item: Item, info: dict | None) -> None:
+        self._formats_loading = False
+        if not item.removed:
+            self._formats_failed = 0 if info else self._formats_failed + 1
+            if self._formats_failed == self.FORMATS_FAILURES:
+                self.log("The resolutions of some videos could not be looked up - trying again in a few minutes.")
+        if info and not item.removed:
+            item.heights, item.sizes = info.get("heights") or [], info.get("sizes") or {}
+            item.live = info.get("live", False)
+            item.duration = item.duration or info.get("duration")
+            self.view.touch(item)
+            self._schedule_queue_save()
+        self.schedule_formats()
 
     def request_thumb(self, item: Item) -> None:
         """Called when a card is painted: load its thumbnail if it does not have one yet."""
@@ -1552,7 +1742,7 @@ class App(QMainWindow):
         if len(info["entries"]) == 1:
             return info["entries"]
         self.show_window()
-        dialog = PlaylistDialog(self, info["title"], info["entries"])
+        dialog = PlaylistDialog(self, info["title"], info["entries"], again=not self.arch_var.get())
         dialog.exec()
         return dialog.result
 
@@ -2196,7 +2386,7 @@ class App(QMainWindow):
 
     def snapshot(self) -> dict:
         return {"mode": self.mode_key(), "out": Path(self.out_var.get() or DEFAULT_OUT).expanduser(),
-                "subs": self.subs_var.get(), "thumb": self.thumb_var.get(),
+                "subs": self.subs_var.get(), "thumb": self.thumb_var.get(), "tags": self.tags_var.get(),
                 "archive": False,                      # "skip already downloaded" is decided by add_urls (History)
                 "cookies": self.cookies(), "uploader": self.uploader_var.get(),
                 "single": self.single_var.get(), "sponsor": self.sponsor_var.get(),
@@ -2205,7 +2395,7 @@ class App(QMainWindow):
                 "name": self.name_var.get().strip(), "proxy": self.proxy_var.get().strip(),
                 "compat": self.compat_var.get(),
                 "args": self.args_var.get().strip(), "chapters": self.chapters_var.get(),
-                "format": "", "section": "", "exact": False, "split": False}
+                "format": "", "section": "", "exact": False, "split": False, "no_live": False}
 
     def _launch(self, item: Item) -> None:
         opts = self.snapshot()
@@ -2218,7 +2408,7 @@ class App(QMainWindow):
             self.view.touch(item)
             return
         ov = item.overrides                    # what was changed for this item wins
-        for key in ("mode", "format", "section", "exact", "split", "chapters", "name", "subs"):
+        for key in ("mode", "format", "section", "exact", "split", "chapters", "name", "subs", "no_live"):
             if key in ov:
                 opts[key] = ov[key]
         if ov.get("extra"):
@@ -2248,13 +2438,26 @@ class App(QMainWindow):
             extra = shlex.split(o["args"])
         except ValueError:
             extra = None
-        args = core.build_args(o["mode"], o["out"], subs=o["subs"], thumb=o["thumb"], archive=o["archive"],
-                               cookies_browser=o["cookies"], sort_by_uploader=o["uploader"],
-                               no_playlist=o["single"], also_audio=o["also"], limit_rate=o["limit"],
-                               sponsorblock=o["sponsor"], sub_langs=o["sub_langs"], format_override=o["format"],
-                               section=o["section"], exact_cut=o["exact"], embed_chapters=o["chapters"],
-                               compat=o["compat"], split_chapters=o["split"], proxy=o["proxy"],
-                               name_template=o["name"], extra=extra)
+
+        def arguments(cover: bool = True) -> list[str]:
+            return core.build_args(o["mode"], o["out"], subs=o["subs"], thumb=o["thumb"], archive=o["archive"],
+                                   cookies_browser=o["cookies"], sort_by_uploader=o["uploader"],
+                                   no_playlist=o["single"], also_audio=o["also"], limit_rate=o["limit"],
+                                   sponsorblock=o["sponsor"], sub_langs=o["sub_langs"], format_override=o["format"],
+                                   section=o["section"], exact_cut=o["exact"], embed_chapters=o["chapters"],
+                                   compat=o["compat"], split_chapters=o["split"], proxy=o["proxy"],
+                                   name_template=o["name"], tags=o["tags"], album=item.album, cover=cover,
+                                   no_live=o["no_live"], extra=extra)
+
+        def without_cover() -> list[str] | None:
+            """A picture that cannot be converted or embedded must not cost the song: once more without it."""
+            if not (audio and o["tags"] and core.COVER_ERROR_RE.search(item.error)):
+                return None
+            self.log(f"[{shorten(item.title, 28)}] The cover did not work out - downloading without it.")
+            item.error, state["error_open"] = "", False
+            again = core.prepare_command(arguments(cover=False), self.log)
+            return again[1] if again else None
+
         found: dict = {}
         state = {"skipped": False, "last": 0.0, "error_open": False}
 
@@ -2287,6 +2490,8 @@ class App(QMainWindow):
                 self.ui(refresh_card)
             if core.ARCHIVED_RE.search(line):
                 state["skipped"] = True
+            if core.FILTERED_RE.search(line):
+                state["skipped"] = item.live = True
             if line.startswith("ERROR"):
                 item.error = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)?", "", line).strip()
                 state["error_open"] = not item.error           # yt-dlp sometimes puts the message on the next line
@@ -2297,7 +2502,7 @@ class App(QMainWindow):
 
         rc = 1
         try:
-            prepared = core.prepare_command(args, self.log) if extra is not None else None
+            prepared = core.prepare_command(arguments(), self.log) if extra is not None else None
             if extra is None:
                 item.error = "Unbalanced quotes in the extra yt-dlp arguments"
             elif prepared is None:
@@ -2305,7 +2510,7 @@ class App(QMainWindow):
             else:
                 base, args = prepared
                 rc = core.download_one(base, args, item.url, o["out"], on_line, item.stop,
-                                       clean_intermediates=bool(o["also"]) and not audio)
+                                       clean_intermediates=bool(o["also"]) and not audio, second_try=without_cover)
         except Exception as e:                 # never leave a card stuck on "downloading"
             item.error = str(e)
             self.log(f"ERROR: {e}")
@@ -2328,6 +2533,7 @@ class App(QMainWindow):
                 except OSError:
                     item.size = item.size.lstrip("~")
                 self._add_history(item)
+                self._subscription_file(item)
             self.batch["ok"] += 1
             item.retries = 0
         elif rc == -1:
@@ -2380,6 +2586,7 @@ class App(QMainWindow):
         self.stop_btn.setVisible(bool(counts["downloading"] or self.running))
         self._update_empty()
         self._update_title()
+        self.schedule_formats()
         if self.restored:                      # not before the old queue is back, or it would be overwritten
             self._schedule_queue_save()
 
@@ -2430,7 +2637,7 @@ class App(QMainWindow):
             keep.append({"url": it.url, "title": it.title, "uploader": it.uploader, "duration": it.duration,
                          "thumb_url": it.thumb_url, "overrides": it.overrides, "status": status,
                          "pct": it.pct, "size": it.size, "dests": it.dests, "added_mode": it.added_mode,
-                         "heights": it.heights, "sizes": it.sizes,
+                         "heights": it.heights, "sizes": it.sizes, "album": it.album,
                          "group": self.groups[it.group].to_dict() if it.group in self.groups else None,
                          "interrupted": it.status == "downloading" or it.interrupted})
         core.save_queue(keep)
@@ -2456,6 +2663,7 @@ class App(QMainWindow):
                 item.group = group.id
             item.heights = [int(h) for h in d.get("heights") or [] if isinstance(h, (int, float))]
             item.sizes = d.get("sizes") if isinstance(d.get("sizes"), dict) else {}
+            item.album = d.get("album") if isinstance(d.get("album"), dict) else {}
             if item.title == item.url and item.status == "queued":       # never got its preview
                 item.status = "fetching"
                 self.jobs.submit(0, self._info_job, item, no_playlist, cookies)
@@ -2663,6 +2871,11 @@ class App(QMainWindow):
         bar = self.menuBar()
         self.menu_actions: dict[str, QAction] = {}
 
+        def submenu(parent, text: str) -> QMenu:
+            menu = parent.addMenu(tr(text))
+            self.menu_texts.append((menu, text))
+            return menu
+
         def add(menu: QMenu, text: str, fn, shortcut=None, role=None) -> QAction:
             action = QAction(tr(text), self)
             action.triggered.connect(lambda _=False: fn())
@@ -2672,6 +2885,7 @@ class App(QMainWindow):
                 action.setMenuRole(role)
             menu.addAction(action)
             self.menu_actions[text] = action
+            self.menu_texts.append((action, text))
             return action
 
         def radio(menu: QMenu, var: Var, entries, after=None) -> None:
@@ -2685,6 +2899,7 @@ class App(QMainWindow):
                 actions[value] = action
                 action.triggered.connect(lambda _=False, value=value: (var.set(value), after() if after else None))
                 self.menu_actions[text] = action
+                self.menu_texts.append((action, text))
 
             def show() -> None:
                 if var.get() in actions:
@@ -2692,7 +2907,7 @@ class App(QMainWindow):
             show()
             var.watch(show)
 
-        m = bar.addMenu(tr("&File"))
+        m = submenu(bar, "&File")
         add(m, "Paste links", self._on_global_paste_menu)
         add(m, "Import list …", self.on_import, QKeySequence.Open)
         m.addSeparator()
@@ -2700,7 +2915,7 @@ class App(QMainWindow):
         m.addSeparator()
         add(m, "Quit", self.on_close, QKeySequence.Quit, QAction.QuitRole)
 
-        m = bar.addMenu(tr("&Queue"))
+        m = submenu(bar, "&Queue")
         add(m, "Download / resume all", self.start_all, "Ctrl+Return")
         add(m, "Pause all", self.pause_all, "Ctrl+.")
         add(m, "Cancel running", self.cancel_running)
@@ -2711,18 +2926,18 @@ class App(QMainWindow):
         add(m, "Move up", lambda: self.move_selected(-1))
         add(m, "Move down", lambda: self.move_selected(1))
         m.addSeparator()
-        sort = m.addMenu(tr("Sort by"))
+        sort = submenu(m, "Sort by")
         for name in self.SORT_KEYS:
             add(sort, name, lambda name=name: self.sort_queue(name), role=QAction.NoRole)
         add(m, "Search …", self.focus_search, QKeySequence.Find)
         m.addSeparator()
         add(m, "Start at a set time …", self.schedule_start)
-        radio(m.addMenu(tr("When the queue is done")), self.after_var,
+        radio(submenu(m, "When the queue is done"), self.after_var,
               (("Do nothing", "none"), ("Put the computer to sleep", "sleep"), ("Shut the computer down", "shutdown")))
         m.addSeparator()
         add(m, "Clear finished", self.clear_finished)
 
-        m = bar.addMenu(tr("&View"))
+        m = submenu(bar, "&View")
         radio(m, self.theme_mode, (("Follow system theme", "system"), ("Light theme", "light"),
                                    ("Dark theme", "dark")), after=self.set_theme_mode)
         m.addSeparator()
@@ -2730,7 +2945,7 @@ class App(QMainWindow):
         for i, name in enumerate(("Queue", "History", "Log")):
             add(m, f"Show {name}", lambda i=i: self.select_tab(i), f"Ctrl+{i + 1}")
 
-        m = bar.addMenu(tr("&Tools"))
+        m = submenu(bar, "&Tools")
         add(m, "Subscriptions …", self.open_subscriptions)
         m.addSeparator()
         add(m, "Update yt-dlp", self.on_update_ytdlp)
@@ -2739,7 +2954,7 @@ class App(QMainWindow):
         m.addSeparator()
         add(m, "Open settings folder", lambda: core.open_folder(core.data_dir()), role=QAction.NoRole)
 
-        m = bar.addMenu(tr("&Help"))
+        m = submenu(bar, "&Help")
         add(m, "Project page", lambda: webbrowser.open(f"https://github.com/{core.REPO}"))
         add(m, "Report a problem", lambda: webbrowser.open(f"https://github.com/{core.REPO}/issues"))
         m.addSeparator()

@@ -109,6 +109,26 @@ class BuildArgs(unittest.TestCase):
         self.assertIn("-x", self.args("mp3"))
         self.assertEqual(self.value(self.args("opus"), "--audio-format"), "opus")
 
+    def test_music_tags_are_for_audio_only_and_use_the_playlist_as_album(self):
+        album = {"title": "Mix: 100% (Live)", "artist": "Band", "track": 7}
+        args = self.args("mp3", tags=True, album=album, thumb=True)
+        rules = [args[i + 1] for i, a in enumerate(args) if a == "--parse-metadata"]
+        self.assertEqual(len(rules), 4)
+        self.assertIn(r"#Mix\: 100%% (Live):^#(?P<meta_album>.+)$", rules[1])
+        self.assertTrue(rules[3].startswith("%(album|)s#7:"), rules[3])
+        self.assertEqual(args.count("--embed-thumbnail"), 1)
+        self.assertIn("crop", self.value(args, "--ppa"))
+        self.assertNotIn("--embed-thumbnail", self.args("mp3", tags=True, cover=False, thumb=True))
+        self.assertNotIn("--parse-metadata", self.args("video", tags=True, album=album, also_audio="mp3"))
+        self.assertEqual(self.args("mp3", tags=True).count("--parse-metadata"), 1, "no playlist, no album")
+
+    def test_a_playlist_as_an_album(self):
+        def tag(title, *names):
+            return app.album_tag({"title": title, "entries": [{"uploader": n} for n in names]})
+        self.assertEqual(tag("Album - World Domination", "BAND - Topic", "BAND"), {"title": "World Domination", "artist": "BAND"})
+        self.assertEqual(tag("My mix", "A", "B")["artist"], "Various Artists")
+        self.assertEqual(tag("My mix", "", "")["artist"], "")
+
     def test_format_override_beats_mode_but_audio_still_extracts(self):
         a = self.args("mp3", format_override="251")
         self.assertEqual(self.value(a, "-f"), "251")
@@ -1000,6 +1020,58 @@ class SubscriptionHelpers(unittest.TestCase):
         more = [{"url": f"https://x.test/watch?v=n{i}"} for i in range(5)]
         self.assertEqual([e["url"][-2:] for e in app.unseen_entries(sub, more + entries)], ["n4", "n3", "n2", "n1", "n0"])
         self.assertLessEqual(len(sub["seen"]), app.SEEN_MAX)
+
+    def test_what_is_only_announced_is_looked_at_again_later(self):
+        sub = {"seen": []}
+        premiere = {"url": "https://youtu.be/aaaaaaaaaaa", "live_status": "is_upcoming"}
+        self.assertEqual(app.unseen_entries(sub, [premiere]), [])
+        premiere["live_status"] = ""
+        self.assertEqual(app.unseen_entries(sub, [premiere]), [premiere], "it has come out")
+
+    def test_a_subscriptions_rules_leave_shorts_streams_and_the_oldest_out(self):
+        def yt(n, **kw):
+            return {"url": f"https://www.youtube.com/watch?v=video{n:06d}", "duration": 300, **kw}
+        plain = [yt(n) for n in range(4)]
+        short, by_url = yt(10, duration=45), {"url": "https://www.youtube.com/shorts/abcdefghijk"}
+        live, unknown = yt(11, live_status="is_live"), yt(12, duration=None)
+        elsewhere = {"url": "https://x.test/clip", "duration": 20}
+        fresh = [short, *plain, by_url, live, unknown, elsewhere]
+        self.assertEqual(app.wanted_entries({}, fresh), fresh)
+        self.assertEqual(app.wanted_entries({"no_shorts": True}, fresh), [*plain, live, unknown, elsewhere])
+        self.assertEqual(app.wanted_entries({"no_live": True}, [live, unknown]), [unknown])
+        self.assertEqual(app.wanted_entries({"keep": 2}, plain), plain[-2:], "the newest ones")
+        self.assertEqual(app.wanted_entries({"keep": 0}, plain), plain)
+        self.assertEqual(app.subscription_rules({"keep": 5, "no_shorts": True}), "5 newest · no Shorts")
+
+    def test_only_own_files_that_are_there_count_as_surplus(self):
+        folder = gs.scratch_dir("keep-")
+        paths = [folder / f"{n}.mp4" for n in range(5)]
+        for p in paths:
+            p.write_text("x")
+        sub = {"keep": 2}
+        for p in paths:
+            app.remember_file(sub, "https://x.test/" + p.stem, str(p))
+        app.remember_file(sub, "", "")
+        self.assertEqual(len(sub["files"]), 5)
+        paths[3].unlink()                                      # deleted by hand: does not count
+        other = {"files": [{"path": str(paths[0])}]}
+        self.assertEqual([Path(f["path"]).stem for f in app.surplus_files(sub, [sub, other])], ["1"])
+        self.assertEqual(app.surplus_files({**sub, "keep": 0}), [])
+        self.assertEqual(app.surplus_files({**sub, "keep": 9}), [])
+        self.assertEqual(app.surplus_files({**sub, "keep": "junk"}), [])
+        (folder / "1.en.vtt").write_text("x")
+        (folder / "10.en.vtt").write_text("x")
+        (folder / "1.txt").write_text("x")
+        self.assertEqual([p.name for p in app.files_with(str(paths[1]))], ["1.mp4", "1.en.vtt"])
+
+    def test_the_history_tells_what_is_still_there(self):
+        folder = gs.scratch_dir("hist-")
+        (folder / "a").write_text("x")
+        rows = [{"url": "https://x.test/a", "mode": "mp3", "path": str(folder / "a")},
+                {"url": "https://x.test/a", "mode": "mp3", "path": str(folder / "gone")},
+                {"url": "https://x.test/b", "mode": "mp3", "path": str(folder / "gone")},
+                {"url": "https://x.test/c", "mode": "video", "path": str(folder / "a")}]
+        self.assertEqual(app.downloaded_files(rows, "mp3"), {"x.test/a": True, "x.test/b": False})
 
     def test_the_formats_of_a_video_are_summed_up(self):
         heights, sizes = app.format_summary([
