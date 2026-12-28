@@ -31,8 +31,8 @@ def run(background: bool = False) -> int:
 
     app = App(background=background)
     app.instance = lock
-    lock.on_show = lambda: app.ui(app.show_window)
-    lock.on_quit = lambda: app.ui(lambda: app.on_close(ask=False))        # an installer wants to replace the files
+    lock.on_request(show=lambda: app.ui(app.show_window),
+                    quit_=lambda: app.ui(lambda: app.on_close(ask=False)))      # an installer replaces the files
     return qt.exec()
 
 

@@ -805,7 +805,7 @@ class Autostart(unittest.TestCase):
     def test_a_second_start_shows_the_first_window_and_quits(self):
         port, shown = self.free_port(), []
         first = app.InstanceLock(port)
-        first.on_show = lambda: shown.append(1)
+        first.on_request(show=lambda: shown.append(1), quit_=lambda: None)
         self.addCleanup(first.release)
         self.assertTrue(first.claim())
         second = app.InstanceLock(port)
@@ -835,6 +835,22 @@ class Autostart(unittest.TestCase):
             self.assertTrue(lock.claim())                              # nobody answers like simple-ytdlp
             self.assertIsNone(lock.sock)
 
+    def test_what_is_asked_while_the_window_is_still_being_built_is_done_afterwards(self):
+        port = self.free_port()
+        starting = app.InstanceLock(port)
+        self.assertTrue(starting.claim())
+        self.addCleanup(starting.release)
+        result = []
+        asker = threading.Thread(target=lambda: result.append(app.InstanceLock(port).ask_to_quit(wait=10.0)))
+        asker.start()
+        end = time.monotonic() + 5
+        while not starting._early and time.monotonic() < end:
+            time.sleep(0.01)
+        done = []
+        starting.on_request(show=lambda: done.append("show"), quit_=lambda: (done.append("quit"), starting.release()))
+        asker.join(10)
+        self.assertEqual((done, result), (["quit"], [True]))
+
     def test_an_installer_can_ask_the_running_program_to_quit(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -844,7 +860,8 @@ class Autostart(unittest.TestCase):
         self.assertTrue(running.claim())
         self.addCleanup(running.release)
         asked = []
-        running.on_quit = lambda: (asked.append(1), threading.Timer(0.5, running.release).start())
+        running.on_request(show=lambda: None,
+                           quit_=lambda: (asked.append(1), threading.Timer(0.5, running.release).start()))
         self.assertTrue(app.InstanceLock(port).ask_to_quit(wait=10.0))
         self.assertEqual(asked, [1], "asked once, then only watched")
         stubborn = app.InstanceLock(port)
