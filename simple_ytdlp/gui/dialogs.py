@@ -10,6 +10,7 @@ import webbrowser
 
 import PySide6
 from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
                                QRadioButton, QSpinBox, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
@@ -17,7 +18,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFor
 
 from .. import core
 from ..i18n import LANGUAGES, tr
-from .theme import Binder, Switch, Var, icon_pixmap, localize, muted, segments
+from .theme import COLORS, Binder, Switch, Var, current_theme, icon_pixmap, localize, muted, segments
 
 
 def accent(button: QPushButton) -> QPushButton:
@@ -36,9 +37,12 @@ def heading(text: str, delta: float = 2.0) -> QLabel:
 
 
 class PlaylistDialog(QDialog):
-    """Pick the videos of a playlist. After it closes, .result is the chosen entries (or None)."""
+    """Pick the videos of a playlist. An entry's "state" says what is known about it: what is new, missing or failed
+    is ticked, what was downloaded before is not (unless again is set), and what is in the queue already cannot be
+    added twice. After the window closes, .result is the chosen entries (or None)."""
+    STATES = {"new": "", "done": "downloaded", "missing": "file is missing", "failed": "failed", "queued": "in the queue"}
 
-    def __init__(self, parent, title: str, entries: list[dict]):
+    def __init__(self, parent, title: str, entries: list[dict], again: bool = False):
         super().__init__(parent)
         self.result = None
         self.entries = entries
@@ -47,23 +51,38 @@ class PlaylistDialog(QDialog):
         box = QVBoxLayout(self)
         box.setContentsMargins(16, 14, 16, 14)
         box.addWidget(heading(core.shorten(title or "Playlist", 70)))
-        box.addWidget(muted(QLabel(f"{len(entries)} videos - untick the ones you do not want")))
+        self.states = [e.get("state") or "new" for e in entries]
+        self.wanted = [state in ("new", "missing", "failed") or (again and state == "done") for state in self.states]
+        self.known = any(state != "new" for state in self.states)
+        self.hint = muted(QLabel(self._summary()))
+        self.hint.setWordWrap(True)
+        box.addWidget(self.hint)
         self.list = QListWidget()
         self.list.setAccessibleName("Videos of the playlist")
         for i, e in enumerate(entries):
             dur = core.fmt_duration(e.get("duration"))
-            row = QListWidgetItem(f"{i + 1}.  {e['title']}" + (f"   ({dur})" if dur else ""))
-            row.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
-            row.setCheckState(Qt.Checked)
+            state = self.states[i]
+            row = QListWidgetItem(f"{i + 1}.  {e['title']}" + (f"   ({dur})" if dur else "")
+                                  + (f"   ·  {tr(self.STATES[state])}" if state != "new" else ""))
+            row.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsSelectable
+                         | (Qt.NoItemFlags if state == "queued" else Qt.ItemIsEnabled))
+            row.setCheckState(Qt.Checked if self.wanted[i] else Qt.Unchecked)
+            row.setSizeHint(QSize(0, max(self.list.fontMetrics().height() + 8, 22)))
+            if state in ("done", "queued"):
+                row.setForeground(QColor(COLORS[current_theme()]["muted"]))
             self.list.addItem(row)
         self.list.itemChanged.connect(lambda _item: self._update_count())
         self.list.itemActivated.connect(self._flip)                # Enter / double click
         box.addWidget(self.list, 1)
         foot = QHBoxLayout()
-        for text, value in (("All", True), ("None", False)):
+        for text, value in (("All", True), ("Nothing", False)):
             button = QPushButton(text)
             button.clicked.connect(lambda _=False, value=value: self.set_all(value))
             foot.addWidget(button)
+        if self.known:
+            missing = QPushButton("Only what is missing")
+            missing.clicked.connect(self.set_missing)
+            foot.addWidget(missing)
         foot.addStretch(1)
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
@@ -74,19 +93,39 @@ class PlaylistDialog(QDialog):
         box.addLayout(foot)
         self._update_count()
         localize(self)
+        first = next((i for i, on in enumerate(self.checked()) if on), 0)
+        if first:                              # the new ones can be far down
+            self.list.scrollToItem(self.list.item(first), QListWidget.PositionAtTop)
+
+    def _summary(self) -> str:
+        total = len(self.states)
+        if not self.known:
+            return f"{total} videos - untick the ones you do not want"
+        parts = [tr("{new} of {total} videos are new", new=self.states.count("new"), total=total)]
+        for state, text in (("done", "{n} downloaded already"), ("missing", "{n} whose file is missing"),
+                            ("failed", "{n} failed"), ("queued", "{n} in the queue")):
+            if state in self.states:
+                parts.append(tr(text, n=self.states.count(state)))
+        return "  ·  ".join(parts)
 
     def _flip(self, row: QListWidgetItem) -> None:
-        row.setCheckState(Qt.Unchecked if row.checkState() == Qt.Checked else Qt.Checked)
+        if row.flags() & Qt.ItemIsEnabled:
+            row.setCheckState(Qt.Unchecked if row.checkState() == Qt.Checked else Qt.Checked)
 
     def checked(self) -> list[bool]:
         return [self.list.item(i).checkState() == Qt.Checked for i in range(self.list.count())]
 
     def set_checked(self, i: int, value: bool) -> None:
-        self.list.item(i).setCheckState(Qt.Checked if value else Qt.Unchecked)
+        self.list.item(i).setCheckState(Qt.Checked if value and self.states[i] != "queued" else Qt.Unchecked)
 
     def set_all(self, value: bool) -> None:
         for i in range(self.list.count()):
             self.set_checked(i, value)
+
+    def set_missing(self) -> None:
+        """Tick what is not on the disk yet."""
+        for i, state in enumerate(self.states):
+            self.set_checked(i, state in ("new", "missing", "failed"))
 
     def _update_count(self) -> None:
         n = sum(self.checked())
@@ -305,16 +344,18 @@ class ItemDialog(QDialog):
             result["chapters"] = self.chap_var.get()
         if self.subs_choice.get() in ("Yes", "No"):
             result["subs"] = self.subs_choice.get() == "Yes"
-        if "name" in self.item.overrides:                              # set by the program, not in this window
-            result["name"] = self.item.overrides["name"]
+        for key in ("name", "no_live"):                                # set by the program, not in this window
+            if key in self.item.overrides:
+                result[key] = self.item.overrides[key]
         if self.out_dir:
             result["out"] = self.out_dir
         self.item.overrides = result
         if all_waiting:
             for other in self.app.items:
                 if other is not self.item and other.status == "queued":
-                    keep = {k: v for k, v in other.overrides.items() if k == "name"}
-                    other.overrides = {**result, **keep}
+                    keep = {k: v for k, v in other.overrides.items() if k in ("name", "no_live")}
+                    shared = {k: v for k, v in result.items() if k not in ("name", "no_live")}
+                    other.overrides = {**shared, **keep}
                     self.app.view.touch(other)
         self.app.view.touch(self.item)
         self.accept()
@@ -433,8 +474,9 @@ class SettingsDialog(QDialog):
         for code, name in LANGUAGES.items():
             language.addItem(name, code)
         self.bind.combo(app.language_var, language)
+        self.language_combo = language
         app.language_var.watch(self._language_changed)
-        self.row("Language", language, "Takes effect the next time the program starts.")
+        self.row("Language", language)
         self.rule()
         self.login_switch = self.switch("Start with the computer", app.login_var,
                                         "Starts quietly in the background when you log in.")
@@ -479,6 +521,8 @@ class SettingsDialog(QDialog):
         app.subs_check = self.switch("Subtitles", app.subs_var)
         self.line("Subtitle languages", app.sub_langs_var, "", 150, "en,de or all")
         self.rule()
+        self.switch("Music tags and square cover", app.tags_var,
+                    "MP3, M4A and Opus files get artist, album and track number (a playlist counts as an album).")
         self.switch("Embed thumbnail", app.thumb_var)
         self.switch("Embed chapters", app.chapters_var)
         self.switch("Remove sponsor segments", app.sponsor_var, "Uses SponsorBlock (YouTube).")
@@ -535,7 +579,14 @@ class SettingsDialog(QDialog):
 
     def _language_changed(self) -> None:
         self.app.save_options()
-        self.app.toast("The language changes the next time you start the program")
+        self.app.change_language()
+        self.retranslate()
+
+    def retranslate(self) -> None:
+        """What theme.localize cannot know: the names of the pages and the first entry of the language box."""
+        for i, page in enumerate(self.PAGES):
+            self.nav.item(i).setText(tr(page))
+        self.language_combo.setItemText(0, tr("Same as the computer"))
 
     def _closed(self, _code=0) -> None:
         self.bind.release()
@@ -620,12 +671,13 @@ class AboutDialog(QDialog):
 
 class SubscriptionsDialog(QDialog):
     """The channels and playlists whose new videos are downloaded by themselves."""
+    KEEP = (0, 5, 10, 20, 50)                  # how many videos can be kept (0: all)
 
     def __init__(self, app):
         super().__init__(app)
         self.app = app
         self.setWindowTitle("Subscriptions")
-        self.resize(760, 420)
+        self.resize(860, 480)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 14)
         box.addWidget(heading("Subscriptions"))
@@ -647,16 +699,36 @@ class SubscriptionsDialog(QDialog):
         box.addLayout(add)
         self.tree = QTreeWidget()
         self.tree.setAccessibleName("Subscriptions")
-        self.tree.setHeaderLabels(["Channel or playlist", "Downloads as", "Folder", "Last checked"])
+        self.tree.setHeaderLabels(["Channel or playlist", "Downloads as", "Keeps", "Folder", "Last checked"])
         self.tree.setRootIsDecorated(False)
         self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         header = self.tree.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, header.ResizeMode.Stretch)
-        self.tree.setColumnWidth(1, 150)
-        self.tree.setColumnWidth(2, 170)
-        self.tree.setColumnWidth(3, 120)
+        for column, width in ((1, 150), (2, 170), (3, 150), (4, 120)):
+            self.tree.setColumnWidth(column, width)
+        self.tree.itemSelectionChanged.connect(self._show_rules)
         box.addWidget(self.tree, 1)
+        rules = QHBoxLayout()                  # what the selected subscriptions keep and leave out
+        rules.setContentsMargins(0, 4, 0, 4)
+        rules.setSpacing(10)
+        self.keep_lbl = QLabel("Keep")
+        self.keep_combo = QComboBox()
+        self.keep_combo.setAccessibleName("How many videos to keep")
+        self.keep_combo.setToolTip("When a new video has been downloaded, the oldest one goes to the trash. Only files "
+                                   "this subscription downloaded are touched.")
+        self.keep_lbl.setBuddy(self.keep_combo)
+        self.keep_combo.activated.connect(lambda i: self.set_keep(self.keep_combo.itemData(i)))
+        self.shorts_check = QCheckBox("Skip Shorts")
+        self.shorts_check.setToolTip("YouTube Shorts, and YouTube videos of up to a minute")
+        self.shorts_check.clicked.connect(lambda on: self.set_rule("no_shorts", on))
+        self.live_check = QCheckBox("Skip live streams")
+        self.live_check.setToolTip("Live streams and their recordings; premieres are still downloaded")
+        self.live_check.clicked.connect(lambda on: self.set_rule("no_live", on))
+        for widget in (self.keep_lbl, self.keep_combo, self.shorts_check, self.live_check):
+            rules.addWidget(widget)
+        rules.addStretch(1)
+        box.addLayout(rules)
         row = QHBoxLayout()
         self.check_btn = QPushButton("Check now")
         self.check_btn.clicked.connect(lambda: app.check_subscriptions(manual=True))
@@ -679,19 +751,52 @@ class SubscriptionsDialog(QDialog):
         self.refresh()
         localize(self)
 
+    def _fill_keep(self, chosen: int) -> None:
+        self.keep_combo.clear()
+        for n in sorted({*self.KEEP, chosen}):
+            self.keep_combo.addItem(tr("The newest {n}", n=n) if n else tr("All videos"), n)
+        self.keep_combo.setCurrentIndex(self.keep_combo.findData(chosen))
+
+    def _show_rules(self) -> None:
+        """Show the rules of the selected subscription (of the first one, if there are several)."""
+        subs = self.app.subscriptions_of(self.selected_urls())
+        self._fill_keep(core.keep_limit(subs[0]) if subs else 0)
+        self.shorts_check.setChecked(bool(subs) and bool(subs[0].get("no_shorts")))
+        self.live_check.setChecked(bool(subs) and bool(subs[0].get("no_live")))
+        for widget in (self.keep_lbl, self.keep_combo, self.shorts_check, self.live_check):
+            widget.setEnabled(bool(subs))
+
+    def set_keep(self, n: int) -> None:
+        self.app.set_subscription_keep(self.selected_urls(), n, parent=self)
+        self.refresh()
+
+    def set_rule(self, name: str, on: bool) -> None:
+        self.app.set_subscription_rule(self.selected_urls(), name, on)
+        self.refresh()
+
+    def retranslate(self) -> None:
+        self.refresh()
+
     def refresh(self) -> None:
+        selected = self.selected_urls()
         self.tree.clear()
         for sub in self.app.subscriptions:
             row = QTreeWidgetItem([sub.get("title") or sub["url"], core.mode_label(sub.get("mode", "")),
+                                   core.subscription_rules(sub),
                                    core.tilde_path(sub["out"], 30) if sub.get("out") else tr("Standard"),
                                    core.humanize_when(sub.get("checked", 0))])
-            row.setToolTip(2, sub.get("out") or "")
+            row.setToolTip(2, core.subscription_rules(sub))
+            row.setToolTip(3, sub.get("out") or "")
             row.setToolTip(0, sub["url"])
             row.setData(0, Qt.UserRole, sub["url"])
             self.tree.addTopLevelItem(row)
+            row.setSelected(sub["url"] in selected)
+        if not self.selected_urls() and self.tree.topLevelItemCount() == 1:
+            self.tree.topLevelItem(0).setSelected(True)
+        self._show_rules()
 
     def rows(self) -> list[list[str]]:
-        return [[self.tree.topLevelItem(i).text(c) for c in range(4)] for i in range(self.tree.topLevelItemCount())]
+        return [[self.tree.topLevelItem(i).text(c) for c in range(5)] for i in range(self.tree.topLevelItemCount())]
 
     def selected_urls(self) -> set:
         return {row.data(0, Qt.UserRole) for row in self.tree.selectedItems()}

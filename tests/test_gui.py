@@ -1194,7 +1194,9 @@ class Groups(GuiCase):
             app.open_subscriptions()
             window = app.subs_win
             self.addCleanup(window.close)
-            self.assertEqual(window.rows()[0][2], "Standard")
+            self.assertEqual(window.rows()[0][3], "Standard")
+            self.assertEqual(len(window.selected_urls()), 1, "the only one there is is selected")
+            window.tree.clearSelection()
             with mock.patch.object(app, "pick_folder", return_value=str(shows)) as pick:
                 window.choose_folder()
                 pick.assert_not_called()
@@ -1202,7 +1204,7 @@ class Groups(GuiCase):
                 window.tree.topLevelItem(0).setSelected(True)
                 window.choose_folder()
             self.assertEqual((app.subscriptions[0]["out"], mod.load_subscriptions()[0]["out"]), (str(shows), str(shows)))
-            self.assertIn(shows.name[-6:], window.rows()[0][2])
+            self.assertIn(shows.name[-6:], window.rows()[0][3])
             channel["entries"] = [{"url": U("new1"), "title": "New"}, *channel["entries"]]
             app.check_subscriptions(manual=True)
             self.assertTrue(wait(lambda: len(app.items) == 1, 10))
@@ -1210,7 +1212,7 @@ class Groups(GuiCase):
             self.assertEqual((group.path, app.group_out_dir(app.items[0], Path("/x"))), (str(shows), shows))
             window.tree.topLevelItem(0).setSelected(True)
             window.set_folder("")
-            self.assertEqual((app.subscriptions[0]["out"], group.path, window.rows()[0][2]), ("", "", "Standard"))
+            self.assertEqual((app.subscriptions[0]["out"], group.path, window.rows()[0][3]), ("", "", "Standard"))
 
     def test_groups_stay_together_when_sorting_and_moving(self):
         single = mk(1, title="Zzz single")
@@ -1393,6 +1395,277 @@ class Subscriptions(GuiCase):
         self.assertIn("Subscriptions …", app.menu_titles()["Tools"])
 
 
+def i18n_texts():
+    import importlib
+    return importlib.import_module("simple_ytdlp.lang_de").TEXTS
+
+
+class SubscriptionRules(GuiCase):
+    """A subscription can keep only its newest videos and leave Shorts and live streams out."""
+
+    def setUp(self):
+        super().setUp()
+        app.groups.clear()
+        self.trashed = []
+        self.sub = {"url": "https://x.test/list", "title": "Nature", "mode": "video", "seen": []}
+        app.subscriptions[:] = [self.sub]
+
+        def trash(path):
+            self.trashed.append(Path(path).name)
+            Path(path).unlink()
+            return True
+        patch = mock.patch.object(app, "trash", trash)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(mod.save_subscriptions, [])
+        self.addCleanup(app.subscriptions.clear)
+
+    def files(self, count):
+        for n in range(count):
+            path = self.out / f"v{n}.mp4"
+            path.write_text("x")
+            mod.remember_file(self.sub, U(f"v{n}"), str(path))
+
+    def test_a_limit_is_asked_for_and_only_then_clears_the_oldest_files_away(self):
+        self.files(4)
+        (self.out / "mine.mp4").write_text("x")
+        with mock.patch.object(app, "ask", return_value=False) as ask:
+            self.assertFalse(app.set_subscription_keep({self.sub["url"]}, 3))
+            self.assertIn("right now: 1", ask.call_args[0][1])
+        self.assertEqual((mod.keep_limit(self.sub), self.trashed), (0, []), "no without a yes")
+        with mock.patch.object(app, "ask", return_value=True):
+            self.assertTrue(app.set_subscription_keep({self.sub["url"]}, 3))
+        self.assertEqual(self.trashed, ["v0.mp4"])
+        self.assertEqual(len(mod.load_subscriptions()[0]["files"]), 3)
+        self.assertTrue((self.out / "mine.mp4").exists(), "what it did not download is none of its business")
+        with mock.patch.object(app, "ask") as ask:
+            app.set_subscription_keep({self.sub["url"]}, 0)
+            ask.assert_not_called()
+
+    def test_a_finished_download_pushes_the_oldest_out(self):
+        self.files(2)
+        self.sub["keep"] = 2
+        gid = app.new_group("s:" + mod.url_key(self.sub["url"]), "Nature", "subscription")
+        app.add_urls([U("fresh1")], group=gid)
+        self.assertTrue(wait(lambda: app.items and app.items[0].status == "queued", 15))
+        app.start_all()
+        self.assertTrue(wait(lambda: app.items[0].status == "done", 20))
+        self.assertEqual(self.trashed, ["v0.mp4"])
+        self.assertEqual([Path(f["path"]).name for f in self.sub["files"]][0], "v1.mp4")
+        self.assertTrue(Path(app.items[0].path).exists())
+
+    def test_a_file_the_system_does_not_take_stays_noted(self):
+        self.files(2)
+        self.sub["keep"] = 1
+        with mock.patch.object(app, "trash", return_value=False):
+            app._clear_surplus(self.sub)
+        pump(30)
+        self.assertEqual(len(self.sub["files"]), 2)
+        self.assertIn("could not be moved to the trash", self.log_text())
+
+    def test_the_real_trash_is_used(self):
+        path = self.out / "really.txt"
+        path.write_text("x")
+        if win.App.trash(str(path)):                           # (some systems without a desktop have none)
+            self.assertFalse(path.exists())
+        self.assertFalse(win.App.trash(str(self.out / "never there.txt")))
+
+    def test_a_check_leaves_out_what_the_rules_say(self):
+        self.sub.update(no_shorts=True, no_live=True)
+        found = {"is_playlist": True, "title": "Nature", "entries": [
+            {"url": "https://www.youtube.com/shorts/abcdefghijk", "title": "Short"},
+            {"url": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "title": "Now", "live_status": "is_live"},
+            {"url": U("normal"), "title": "Normal"}]}
+        with mock.patch.object(app, "start_all"):
+            app._subscriptions_checked([(self.sub, found)], False)
+        self.assertEqual([it.url for it in app.items], [U("normal")])
+        self.assertTrue(app.items[0].overrides["no_live"])
+        self.assertEqual(len(self.sub["seen"]), 3, "left out for good")
+        pump(30)
+        self.assertIn("2 new video(s) left out", self.log_text())
+        wait(lambda: app.items[0].status == "queued", 15)
+        app.start_all()
+        self.assertTrue(wait(lambda: any("-o" in c for c in calls()), 15))
+        self.assertIn(mod.NO_LIVE_FILTER, [c for c in calls() if "-o" in c][0])
+
+    def test_the_window_shows_and_changes_the_rules(self):
+        app.open_subscriptions()
+        window = app.subs_win
+        self.addCleanup(window.close)
+        self.assertEqual(window.rows()[0][2], "All videos")
+        window.shorts_check.click()
+        window.live_check.click()
+        self.assertEqual((self.sub["no_shorts"], self.sub["no_live"]), (True, True))
+        self.assertEqual(window.rows()[0][2], "All videos · no Shorts · no live streams")
+        with mock.patch.object(app, "ask", return_value=False):
+            window.set_keep(5)
+        self.assertEqual(window.keep_combo.currentText(), "All videos", "declined: shown as it is")
+        with mock.patch.object(app, "ask", return_value=True):
+            window.set_keep(5)
+        self.assertEqual(window.keep_combo.currentText(), "The newest 5")
+        window.tree.clearSelection()
+        self.assertFalse(window.keep_combo.isEnabled())
+
+
+class PlaylistAgain(GuiCase):
+    """A playlist that is added again: what is new or missing is ticked, the rest is there already."""
+
+    def setUp(self):
+        super().setUp()
+        app.groups.clear()
+        app.single_var.set(False)
+        self.addCleanup(app.single_var.set, True)
+        history = list(app.history)
+        self.addCleanup(lambda: app.history.__setitem__(slice(None), history))
+        app.history.clear()
+        self.dialogs = []
+
+    def note(self, n, there=True):
+        path = self.out / f"{n}.mp4"
+        if there:
+            path.write_text("x")
+        app.history.append({"url": U(str(n)), "mode": "video", "path": str(path), "title": str(n), "time": 1})
+
+    def add_playlist(self, choose=lambda d: d.choose()):
+        def run(dialog):
+            self.dialogs.append(dialog)
+            choose(dialog)
+        with mock.patch.object(dialogs.PlaylistDialog, "exec", run):
+            app.add_urls([U("playlist1")])
+            count = len(self.dialogs)
+            self.assertTrue(wait(lambda: len(self.dialogs) > count or (self.dialogs and not any(
+                it.status == "fetching" for it in app.items)), 15))
+        pump(30)
+        return self.dialogs[-1]
+
+    def test_new_and_missing_videos_are_ticked(self):
+        for n in (1, 2, 3):
+            self.note(n)
+        self.note(4, there=False)
+        dialog = self.add_playlist()
+        self.assertEqual(dialog.states, ["done"] * 3 + ["missing"] + ["new"] * 3)
+        self.assertEqual(dialog.hint.text(), "3 of 7 videos are new  ·  3 downloaded already  ·  1 whose file is missing")
+        self.assertIn("downloaded", dialog.list.item(0).text())
+        self.assertEqual([it.url for it in app.items], [U(str(n)) for n in (4, 5, 6, 7)])
+        self.assertEqual([it.album["track"] for it in app.items], [4, 5, 6, 7], "the place in the whole playlist")
+        self.assertEqual(app.items[0].album["title"], "My Test Playlist")
+        dialog = self.add_playlist(lambda d: d.reject())
+        self.assertEqual(dialog.states, ["done"] * 3 + ["queued"] * 4)
+        dialog.set_all(True)
+        self.assertEqual(dialog.checked(), [True] * 3 + [False] * 4, "what waits already is not added twice")
+        dialog.set_missing()
+        self.assertFalse(dialog.add_btn.isEnabled())
+        self.assertEqual(len(app.items), 4)
+
+    def test_one_missing_song_goes_back_to_its_playlist(self):
+        for n in range(1, 7):
+            self.note(n)
+        self.add_playlist()
+        self.assertEqual([it.url for it in app.items], [U("7")])
+        self.assertEqual(app.groups[app.items[0].group].title, "My Test Playlist", "so it lands in the same folder")
+
+    def test_downloaded_ones_can_be_ticked_and_failed_ones_are_retried(self):
+        self.note(1)
+        failed, done = mod.Item(U("2")), mod.Item(U("3"))
+        for it, status in ((failed, "failed"), (done, "done")):
+            it.added_mode, it.status, it.title = "video", status, "x"
+            app.items.append(it)
+        app._items_changed()
+
+        def choose(dialog):
+            self.assertEqual(dialog.states[:3], ["done", "failed", "missing"])
+            dialog.set_all(False)
+            for i in (0, 1, 2):
+                dialog.set_checked(i, True)
+            dialog.choose()
+        with mock.patch.object(app, "start_all"):
+            self.add_playlist(choose)
+        self.assertEqual(sorted(it.url for it in app.items), [U("1"), U("2"), U("3")])
+        self.assertIn(failed, app.items)
+        self.assertEqual(failed.status, "queued")
+        self.assertNotIn(done, app.items, "replaced: its file is gone")
+
+    def test_everything_is_ticked_when_downloaded_videos_are_not_skipped(self):
+        self.note(1)
+        app.arch_var.set(False)
+        self.addCleanup(app.arch_var.set, True)
+        dialog = self.add_playlist(lambda d: d.reject())
+        self.assertEqual(dialog.checked(), [True] * 7)
+
+
+class CoverTrouble(GuiCase):
+    def test_a_cover_that_fails_does_not_cost_the_song(self):
+        app.kind_var.set("audio")
+        it = add(U("badcover"))
+        app.start_all()
+        self.assertTrue(wait(lambda: it.finished, 20))
+        self.assertEqual((it.status, it.error), ("done", ""))
+        runs = [c for c in calls() if "-o" in c]
+        self.assertEqual(["--embed-thumbnail" in c for c in runs], [True, False])
+        self.assertIn("--parse-metadata", runs[1], "the tags are still written")
+        self.assertFalse((self.out / "failed.log").exists())
+
+    def test_other_failures_are_not_tried_twice(self):
+        app.kind_var.set("audio")
+        it = add(U("fail_song"))
+        app.start_all()
+        self.assertTrue(wait(lambda: it.finished, 20))
+        self.assertEqual(it.status, "failed")
+        self.assertEqual(len([c for c in calls() if "-o" in c]), 1)
+
+
+class PlaylistFormats(GuiCase):
+    """The resolutions of playlist videos are looked up in the background, one at a time."""
+
+    def setUp(self):
+        super().setUp()
+        app._formats_failed = 0
+        app._formats_loading = False
+        app.formats_timer.stop()
+        for name, value in (("FORMATS_PAUSE", 20), ("FORMATS_REST", 60_000)):
+            patch = mock.patch.object(app, name, value, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(app.formats_timer.stop)
+
+    def fill(self, count, mode="video"):
+        for n in range(count):
+            it = mk(n)
+            it.added_mode = mode
+            app.items.append(it)
+        app._items_changed()
+
+    def test_cards_get_their_real_resolutions(self):
+        self.fill(12)
+        self.assertEqual(card(app.items[0])["quality_text"], "Best")
+        self.assertTrue(wait(lambda: all(it.heights for it in app.items), 30))
+        self.assertEqual(card(app.items[0])["quality_text"], "4K")
+        self.assertIn("about", card(app.items[0])["full"]["status"])
+        self.assertEqual(len(calls()), 12, "each one once")
+
+    def test_music_out_of_sight_is_left_alone_and_downloads_come_first(self):
+        self.fill(30, mode="mp3")
+        seen = len(app.view.visible_items())
+        self.assertLess(seen, 30)
+        self.assertTrue(wait(lambda: sum(it.formats_asked for it in app.items) >= seen and not app._formats_loading, 30))
+        pump(150)
+        self.assertEqual(sum(it.formats_asked for it in app.items), seen)
+        app.items[-1].added_mode = "video"
+        self.assertIs(app._next_without_formats(), app.items[-1])
+        app.items[0].status = "downloading"
+        self.assertIsNone(app._next_without_formats())
+        app.items[0].status = "queued"
+
+    def test_after_several_failures_it_takes_a_rest(self):
+        with mock.patch.object(mod, "fetch_info", return_value=None) as fetch:
+            self.fill(10)
+            self.assertTrue(wait(lambda: app._formats_failed == 3, 15))
+            pump(200)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertGreater(app.formats_timer.remainingTime(), 30_000)
+        self.assertIn("trying again in a few minutes", self.log_text())
+
+
 class InGerman(GuiCase):
     def test_a_window_started_in_german_speaks_german_and_still_works(self):
         import importlib
@@ -1457,8 +1730,84 @@ class InGerman(GuiCase):
         self.addCleanup(lambda: (app.language_var.set("en"), mod.save_settings({"language": "en"})))
         combo.setCurrentIndex(2)
         self.assertEqual((app.language_var.get(), mod.load_settings()["language"]), ("de", "de"))
-        self.assertIn("next time you start", app.toast_lbl.text())
-        self.assertEqual(app.add_btn.text(), "Add", "the running window stays as it is")
+        self.assertEqual(app.add_btn.text(), "Hinzufügen", "without a restart")
+
+    def snapshot_of_texts(self, *windows):
+        """Every text on screen, to compare before and after."""
+        out = []
+        for window in windows:
+            for w in window.findChildren(win.QWidget):
+                if window.notice.isAncestorOf(w):              # made anew each time, the old ones go a bit later
+                    continue
+                for name in ("text", "toolTip", "accessibleName", "placeholderText", "windowTitle"):
+                    if hasattr(w, name) and w is not app.toast_lbl:
+                        out.append((type(w).__name__, name, getattr(w, name)()))
+                if isinstance(w, win.QComboBox):
+                    out.append([w.itemText(i) for i in range(w.count())])
+        return out
+
+    def test_the_language_changes_while_the_program_runs_and_back_again(self):
+        app.subscriptions[:] = [{"url": "https://x.test/list", "title": "L", "mode": "video", "keep": 5}]
+        self.addCleanup(app.subscriptions.clear)
+        self.addCleanup(lambda: (app.language_var.set("en"), app.change_language(), app.save_options()))
+        a, b = mk(1, "paused"), mk(2)
+        b.uploader = mod.NO_PREVIEW
+        app.items.extend([a, b])
+        app._items_changed()
+        app.set_notice("update", "A new version of simple-ytdlp is available: v9.9", actions=[("Update now", print)])
+        tray = win.Tray(app)
+        tray.menu = tray._build_menu()
+        self.addCleanup(tray.timer.stop)
+        app.open_subscriptions()
+        self.addCleanup(app.subs_win.close)
+        app.open_settings()
+        settings = app.settings_win
+        self.addCleanup(settings.close)
+        settings.nav.setCurrentRow(2)
+        pump(30)
+        before = self.snapshot_of_texts(app)
+        menus = app.menu_titles()
+        combo = settings.language_combo
+        combo.setCurrentIndex(combo.findData("de"))
+        pump(30)
+        tray.retranslate()
+        self.assertEqual(list(app.menu_titles()), ["Datei", "Warteschlange", "Ansicht", "Extras", "Hilfe"])
+        self.assertEqual((app.start_btn.text(), app.sort_btn.text()), ("Alle fortsetzen (2)", "Sortieren  ▾"))
+        self.assertEqual(app.quality_combo.itemText(0), "Beste Qualität")
+        self.assertEqual(app.notice_shown()["actions"], ["Jetzt aktualisieren"])
+        self.assertIn("Keine Vorschau", card(b)["full"]["meta"])
+        self.assertEqual((settings.windowTitle(), settings.nav.item(0).text(), settings.nav.currentRow()),
+                         ("Einstellungen", "Allgemein", 2), "the page stays open")
+        self.assertEqual(combo.itemText(0), "Wie der Computer")
+        self.assertEqual(app.subs_win.rows()[0][2], "5 neueste")
+        self.assertEqual(app.subs_win.keep_combo.currentText(), "Die neuesten 5")
+        self.assertEqual(app.hist.headerItem().text(0), "Titel")
+        self.assertIn("Beenden", [x.text() for x in tray.menu.actions()])
+        self.assertEqual(app.also_var.get(), "None", "what the texts stand for stays the same")
+        combo.setCurrentIndex(combo.findData("en"))
+        pump(30)
+        self.assertEqual(self.snapshot_of_texts(app), before, "nothing German is left over")
+        self.assertEqual(app.menu_titles(), menus)
+
+    def test_a_window_started_in_german_can_be_switched_to_english(self):
+        import importlib
+        i18n = importlib.import_module("simple_ytdlp.i18n")
+        settings = dict(mod.load_settings())
+        self.addCleanup(mod.save_settings, settings)
+        self.addCleanup(i18n.set_language, "en")
+        mod.save_settings({"language": "de", "bridge": False})
+        app.save_timer.stop()
+        mod.save_queue([])
+        window = win.App(tray=False)
+        self.addCleanup(gs.close_app, window)
+        window.resize(920, 760)
+        window.language_var.set("en")
+        window.change_language()
+        pump(30)
+        german = {de for en, de in i18n_texts().items() if de != en} - set(i18n_texts())
+        shown = {t for row in self.snapshot_of_texts(window) for t in ([row[2]] if isinstance(row, tuple) else row)}
+        self.assertEqual(shown & german, set())
+        self.assertEqual((window.start_btn.text(), window.empty_title.text()), ("Download all", "Paste a link to get started"))
 
 
 class QualityOnTheCard(GuiCase):

@@ -11,7 +11,7 @@ from PySide6.QtGui import (QBrush, QColor, QGuiApplication, QIcon, QLinearGradie
                            QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import QAbstractButton, QApplication, QSizePolicy
 
-from ..i18n import collecting, language, tr
+from ..i18n import tr
 
 # One look on every system: the widgets take these colours through the palette and the style sheet, the queue
 # cards are painted with them directly.
@@ -82,6 +82,14 @@ QLineEdit, QPlainTextEdit, QTreeWidget, QListWidget { background: %(surface)s; c
               border: 1px solid %(border)s; border-radius: 6px; selection-background-color: %(accent)s;
               selection-color: %(on_accent)s; }
 QLineEdit { padding: 5px 8px; min-height: 20px; }
+QCheckBox::indicator, QListWidget::indicator { width: 14px; height: 14px; border: 1px solid %(muted)s;
+              border-radius: 4px; background: %(surface)s; }
+QCheckBox::indicator:checked, QListWidget::indicator:checked { background: %(accent)s; border-color: %(accent)s;
+              image: url("%(tick)s"); }
+QRadioButton::indicator { width: 14px; height: 14px; border: 1px solid %(muted)s; border-radius: 8px;
+              background: %(surface)s; }
+QRadioButton::indicator:checked { width: 6px; height: 6px; border: 5px solid %(accent)s; background: %(on_accent)s; }
+QCheckBox::indicator:disabled, QListWidget::indicator:disabled { border-color: %(border)s; }
 QLineEdit:focus, QPlainTextEdit:focus, QTreeWidget:focus, QListWidget:focus { border-color: %(accent)s; }
 QLineEdit#link { padding: 8px 10px; }
 QLineEdit#compact { padding: 2px 8px; }
@@ -128,29 +136,39 @@ QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::su
 QProgressBar { background: %(track)s; border: none; border-radius: 2px; max-height: 4px; min-height: 4px; }
 QProgressBar::chunk { background: %(accent)s; border-radius: 2px; }
 QListView#queue { background: transparent; border: none; outline: none; }
-""" % {**c, "arrow": _arrow_file(theme)}
+""" % {**c, "arrow": _arrow_file(theme), "tick": _tick_file(theme)}
 
 
 _arrows: dict = {}
 
 
 def _arrow_file(theme: str) -> str:
-    """The small 'opens a list' arrow of the combo boxes, as an image file - a style sheet takes nothing else."""
-    if theme not in _arrows:
+    """The small 'opens a list' arrow of the combo boxes."""
+    return _drawn_file(f"arrow-{theme}", (40, 24), COLORS[theme]["muted"], ((5, 5), (20, 19), (35, 5)))
+
+
+def _tick_file(theme: str) -> str:
+    """The tick of a checked box."""
+    return _drawn_file(f"tick-{theme}", (40, 40), COLORS[theme]["on_accent"], ((9, 21), (17, 29), (31, 12)))
+
+
+def _drawn_file(name: str, size: tuple, colour: str, points: tuple) -> str:
+    """A line drawn into an image file - a style sheet takes nothing else."""
+    if name not in _arrows:
         if "dir" not in _arrows:
             _arrows["dir"] = tempfile.mkdtemp(prefix="simple-ytdlp-ui-")
             atexit.register(shutil.rmtree, _arrows["dir"], ignore_errors=True)
-        pm = QPixmap(40, 24)
+        pm = QPixmap(*size)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(COLORS[theme]["muted"]), 5.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline(QPolygonF([QPointF(5, 5), QPointF(20, 19), QPointF(35, 5)]))
+        p.setPen(QPen(QColor(colour), 5.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
         p.end()
-        path = Path(_arrows["dir"]) / f"arrow-{theme}.png"
+        path = Path(_arrows["dir"]) / f"{name}.png"
         pm.save(str(path))
-        _arrows[theme] = path.as_posix()
-    return _arrows[theme]
+        _arrows[name] = path.as_posix()
+    return _arrows[name]
 
 
 _current = "light"
@@ -353,6 +371,7 @@ class Binder:
         if values is not None:
             for value in values:               # shown in the user's language, kept as the value it stands for
                 combo.addItem(tr(str(value)), str(value))
+            combo.setProperty("translated-values", True)
 
         def current() -> str:
             data = combo.currentData()
@@ -403,32 +422,45 @@ def segments(buttons: list) -> None:
 
 
 def localize(root) -> None:
-    """Put the texts of a finished window into the chosen language: titles, labels, buttons, placeholders, tool
-    tips, tabs and column headers. Texts that are not in the table (titles of videos, paths, names) stay."""
-    if language() == "en" and not collecting():
-        return
+    """Put the texts of a window into the chosen language: titles, labels, buttons, placeholders, tool tips, tabs,
+    column headers and the entries of combo boxes. Texts that are not in the table (titles of videos, paths, names)
+    stay. Each widget remembers its English text, so this can be called again after the language was changed."""
     from PySide6.QtWidgets import (QAbstractButton as Button, QGroupBox, QLabel, QLineEdit, QTabBar, QTreeWidget,
                                    QWidget)
+
+    def put(w, slot: str, text: str, show) -> None:
+        if not text:
+            return
+        english, shown = w.property("english-" + slot), w.property("shown-" + slot)
+        if english is None or text != shown:   # new, or the program has set another text since
+            english = text
+            w.setProperty("english-" + slot, english)
+        new = tr(english)
+        w.setProperty("shown-" + slot, new)
+        if new != text:
+            show(new)
+
     for w in [root, *root.findChildren(QWidget)]:
-        if w.isWindow() and w.windowTitle():
-            w.setWindowTitle(tr(w.windowTitle()))
-        if w.toolTip():
-            w.setToolTip(tr(w.toolTip()))
-        if w.accessibleName():
-            w.setAccessibleName(tr(w.accessibleName()))
-        if isinstance(w, (QLabel, Button)) and w.text():
-            w.setText(tr(w.text()))
-        elif isinstance(w, QGroupBox) and w.title():
-            w.setTitle(tr(w.title()))
-        elif isinstance(w, QLineEdit) and w.placeholderText():
-            w.setPlaceholderText(tr(w.placeholderText()))
+        if w.isWindow():
+            put(w, "title", w.windowTitle(), w.setWindowTitle)
+        put(w, "tip", w.toolTip(), w.setToolTip)
+        put(w, "name", w.accessibleName(), w.setAccessibleName)
+        if isinstance(w, (QLabel, Button)):
+            put(w, "text", w.text(), w.setText)
+        elif isinstance(w, QGroupBox):
+            put(w, "text", w.title(), w.setTitle)
+        elif isinstance(w, QLineEdit):
+            put(w, "text", w.placeholderText(), w.setPlaceholderText)
         elif isinstance(w, QTabBar):
             for i in range(w.count()):
-                w.setTabText(i, tr(w.tabText(i)))
+                put(w, f"tab{i}", w.tabText(i), lambda text, w=w, i=i: w.setTabText(i, text))
         elif isinstance(w, QTreeWidget):
             header = w.headerItem()
             for i in range(w.columnCount()):
-                header.setText(i, tr(header.text(i)))
+                put(w, f"column{i}", header.text(i), lambda text, header=header, i=i: header.setText(i, text))
+        elif w.property("translated-values"):
+            for i in range(w.count()):
+                w.setItemText(i, tr(w.itemData(i)))
 
 
 def muted(label):

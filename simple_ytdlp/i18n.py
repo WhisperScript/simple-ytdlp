@@ -57,10 +57,6 @@ def language() -> str:
     return _lang
 
 
-def collecting() -> bool:
-    return _seen is not None
-
-
 def tr(text: str, **parts) -> str:
     """The text in the chosen language. Texts with changing parts are either templates - tr("{n} links", n=3) -
     or, where they were put together elsewhere, recognised by the patterns of the language."""

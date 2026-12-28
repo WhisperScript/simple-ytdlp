@@ -535,7 +535,10 @@ def build_args(mode: str, out_dir: Path, *, subs=False, thumb=False,
                no_playlist=False, also_audio="", limit_rate="", sponsorblock=False,
                sub_langs="en,de", format_override="", section="", exact_cut=False,
                embed_chapters=False, split_chapters=False, proxy="", name_template="", compat=False,
+               tags=False, album: dict | None = None, cover=True, no_live=False,
                extra: list[str] | None = None) -> list[str]:
+    """The yt-dlp arguments of one download. tags: music tags for audio files (album: the playlist it comes from,
+    see album_tag), with a square cover unless cover is off. no_live: leave live streams and their recordings out."""
     out_dir = Path(out_dir).expanduser()
     name = name_template.strip() or "%(title)s"
     if "%(ext)s" not in name:
@@ -574,8 +577,12 @@ def build_args(mode: str, out_dir: Path, *, subs=False, thumb=False,
         args += ["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--embed-subs",
                  "--sleep-subtitles", "3",         # YouTube answers quick subtitle requests with HTTP 429
                  "--ignore-errors"]                # ...so a failed subtitle track must not fail the video
-    if thumb:
+    if tags and mode in AUDIO_MODES:
+        args += tag_args(album) + (SQUARE_COVER if cover else [])
+    elif thumb:
         args += ["--embed-thumbnail"]
+    if no_live:
+        args += ["--match-filters", NO_LIVE_FILTER]
     if archive:
         args += ["--download-archive", str(out_dir / "archive.txt")]
     args += cookie_args(cookies_browser)
@@ -598,6 +605,40 @@ def build_args(mode: str, out_dir: Path, *, subs=False, thumb=False,
     if extra:
         args += extra
     return args
+
+
+# The largest square from the middle of the picture. yt-dlp splits the value like a shell does and ffmpeg needs the
+# commas quoted, hence both kinds of quotes. Converting jpg to png and back makes every picture go through the filter.
+SQUARE_COVER = ["--embed-thumbnail", "--convert-thumbnails", "webp>jpg/jpg>png/jpeg>png/png>jpg/jpg",
+                "--ppa", "ThumbnailsConvertor+ffmpeg_o:-vf crop=\"'min(iw,ih)':'min(iw,ih)'\""]
+COVER_ERROR_RE = re.compile(r"preprocessing|postprocessing|thumbnail|mutagen|atomicparsley", re.I)
+NO_LIVE_FILTER = "live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live & live_status!=?was_live"
+
+
+def tag_args(album: dict | None) -> list[str]:
+    """Music tags beyond what yt-dlp writes by itself (title, artist, and the album if the video names one): the
+    artist without YouTube's ' - Topic', and for a video without an album the playlist as its album, with the
+    place in it as the track number."""
+    rules = [r"%(artist,creator,uploader|)s:^(?P<meta_artist>.+?)(?: - Topic)?$"]
+    title = " ".join(str((album or {}).get("title") or "").split())
+    if title:
+        def literal(text) -> str:              # a text inside a yt-dlp template, left of the separating colon
+            return str(text).replace("%", "%%").replace(":", r"\:")
+        own_album = "%(album&has|)s#"          # starts with '#' only if the video has no album of its own
+        rules.append(own_album + literal(title) + ":^#(?P<meta_album>.+)$")
+        if album.get("artist"):
+            rules.append(own_album + literal(album["artist"]) + ":^#(?P<meta_album_artist>.+)$")
+        if album.get("track"):
+            rules.append(f"%(album|)s#{int(album['track'])}:^(?:{re.escape(title)})?#(?P<meta_track>\\d+)$")
+    return [part for rule in rules for part in ("--parse-metadata", rule)]
+
+
+def album_tag(info: dict) -> dict:
+    """What the songs of a playlist have in common: the album's title and artist."""
+    title = re.sub(r"^Album - ", "", info.get("title") or "")          # how YouTube Music names its albums
+    names = {re.sub(r" - Topic$", "", e.get("uploader") or "") for e in info.get("entries") or []}
+    names.discard("")
+    return {"title": title, "artist": names.pop() if len(names) == 1 else "Various Artists" if names else ""}
 
 
 def cookie_args(spec: str) -> list[str]:
@@ -826,14 +867,19 @@ def prepare_command(args: list[str], log=print) -> tuple[list[str], list[str]] |
 
 
 def download_one(base: list[str], args: list[str], url: str, out_dir: Path, log=print,
-                 stop_flag=None, clean_intermediates: bool = False) -> int:
+                 stop_flag=None, clean_intermediates: bool = False, second_try=None) -> int:
     """Download one URL. Returns the yt-dlp exit code (-1 = cancelled). Failed URLs are appended
     to failed.log; clean_intermediates removes the raw stream files that -k leaves behind (only
-    files created by this run, so nothing that was already there is touched)."""
+    files created by this run, so nothing that was already there is touched).
+    second_try() is asked after a failure: other arguments to try once more with, or None."""
     out_dir = Path(out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     before = _intermediates(out_dir) if clean_intermediates else set()
     rc = _stream(base + args + ["--", url], log, stop_flag)
+    if rc != 0 and second_try is not None and not (stop_flag is not None and stop_flag.is_set()):
+        other = second_try()
+        if other:
+            rc = _stream(base + other + ["--", url], log, stop_flag)
     if clean_intermediates:
         for leftover in _intermediates(out_dir) - before:
             try:
@@ -968,6 +1014,7 @@ def parse_info(data: dict) -> dict:
                     thumb = f"https://i.ytimg.com/vi/{e['id']}/mqdefault.jpg"
                 info["entries"].append({"title": e.get("title") or url, "url": url,
                                         "duration": e.get("duration"), "thumbnail": thumb,
+                                        "live_status": e.get("live_status") or "",
                                         "uploader": e.get("uploader") or e.get("channel") or ""})
     return info
 
@@ -1005,6 +1052,7 @@ MERGE_RE = re.compile(r'^\[Merger\] Merging formats into "(?P<path>.+)"$')
 EXTRACT_RE = re.compile(r'^\[ExtractAudio\] Destination: (?P<path>.+)$')
 EXISTS_RE = re.compile(r'^\[download\] (?P<path>.+) has already been downloaded$')
 ARCHIVED_RE = re.compile(r"has already been recorded in the archive")
+FILTERED_RE = re.compile(r"does not pass filter \(live_status")          # see NO_LIVE_FILTER
 
 
 def parse_progress(line: str) -> dict | None:
@@ -1160,6 +1208,8 @@ SUBSCRIPTIONS_FILE = data_dir() / "subscriptions.json"
 SUBSCRIPTION_INTERVAL = 3 * 3600               # how often (seconds) channels and playlists are checked for new videos
 SUBSCRIPTION_NEWEST = 30                       # how many of the newest entries a check looks at
 SEEN_MAX = 600
+SHORT_MAX = 60                                 # seconds: a YouTube video up to this length counts as a Short
+SUBTITLE_FILES = {".vtt", ".srt", ".ass", ".lrc"}
 
 
 def load_subscriptions() -> list[dict]:
@@ -1195,18 +1245,86 @@ def new_subscription(url: str, info: dict, mode: str) -> dict:
 
 def unseen_entries(sub: dict, entries: list[dict]) -> list[dict]:
     """The entries of a fresh look at the channel that the subscription has not seen yet (oldest first, so they
-    are downloaded in the order they came out); they are remembered as seen."""
+    are downloaded in the order they came out); they are remembered as seen. What has only been announced (a
+    premiere, a stream) is left for a later look."""
     seen = list(sub.get("seen") or [])
     known = set(seen)
     fresh = []
     for e in entries:
         key = url_key(e["url"])
-        if key not in known:
+        if key not in known and e.get("live_status") != "is_upcoming":
             known.add(key)
             fresh.append(e)
     sub["seen"] = ([url_key(e["url"]) for e in fresh] + seen)[:SEEN_MAX]
     sub["checked"] = time.time()
     return fresh[::-1]
+
+
+def is_short(entry: dict) -> bool:
+    """A YouTube Short: by its address, or because it is that short."""
+    url = entry.get("url") or ""
+    if "/shorts/" in url:
+        return True
+    duration = entry.get("duration")
+    return bool(duration) and duration <= SHORT_MAX and url_key(url).startswith("youtube:")
+
+
+def wanted_entries(sub: dict, fresh: list[dict]) -> list[dict]:
+    """The new entries (oldest first) that the subscription's own rules let through."""
+    if sub.get("no_shorts"):
+        fresh = [e for e in fresh if not is_short(e)]
+    if sub.get("no_live"):
+        fresh = [e for e in fresh if e.get("live_status") in (None, "", "not_live")]
+    keep = keep_limit(sub)
+    return fresh[-keep:] if keep else fresh    # no point in loading what would be cleared away right after
+
+
+def keep_limit(sub: dict) -> int:
+    """How many of its newest videos a subscription keeps (0: all of them)."""
+    try:
+        return max(0, int(sub.get("keep") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def remember_file(sub: dict, url: str, path: str) -> None:
+    """Note a file that this subscription downloaded: only noted files are ever cleared away."""
+    if path:
+        files = [f for f in sub.get("files") or [] if f.get("path") != path]
+        sub["files"] = [*files, {"path": path, "url": url, "time": time.time()}][-SEEN_MAX:]
+
+
+def surplus_files(sub: dict, others=()) -> list[dict]:
+    """The oldest files the subscription downloaded beyond the number it keeps. Files that are gone do not count,
+    and a file that another subscription downloaded too is left alone."""
+    keep = keep_limit(sub)
+    if not keep:
+        return []
+    shared = {f.get("path") for other in others if other is not sub for f in other.get("files") or []}
+    there = [f for f in sub.get("files") or [] if f.get("path") and Path(f["path"]).is_file()]
+    return [f for f in there[:-keep] if f["path"] not in shared]
+
+
+def files_with(path: str) -> list[Path]:
+    """A downloaded file and the subtitle files saved next to it."""
+    main = Path(path)
+    try:
+        extra = [p for p in main.parent.iterdir()
+                 if p.suffix.lower() in SUBTITLE_FILES and p.name.startswith(main.stem + ".") and p != main]
+    except OSError:
+        extra = []
+    return [main, *extra]
+
+
+def subscription_rules(sub: dict) -> str:
+    """'10 newest · no Shorts' - what a subscription keeps and leaves out."""
+    keep = keep_limit(sub)
+    parts = [tr("{n} newest", n=keep) if keep else tr("All videos")]
+    if sub.get("no_shorts"):
+        parts.append(tr("no Shorts"))
+    if sub.get("no_live"):
+        parts.append(tr("no live streams"))
+    return " · ".join(parts)
 
 
 HISTORY_FILE = data_dir() / "history.json"
@@ -1227,6 +1345,16 @@ def save_history(entries: list[dict]) -> None:
         HISTORY_FILE.write_text(json.dumps(entries[-HISTORY_MAX:], indent=1), encoding="utf-8")
     except Exception:
         pass
+
+
+def downloaded_files(history: list[dict], mode: str) -> dict:
+    """{url_key: is its file still there} for everything the history has in this format."""
+    out: dict = {}
+    for h in history:
+        if h.get("mode") == mode and h.get("path"):
+            key = url_key(h.get("url", ""))
+            out[key] = out.get(key, False) or Path(h["path"]).exists()
+    return out
 
 
 def read_url_file(path: str | Path) -> list[str]:
@@ -1925,6 +2053,8 @@ class Item:
         self.group = ""                        # id of the Group it belongs to (a playlist, a subscription), or ""
         self.heights: list[int] = []           # the heights this video is available in (empty: not known)
         self.sizes: dict = {}                  # estimated download sizes, see format_summary
+        self.formats_asked = False             # its formats were looked up (even if nothing came of it)
+        self.album: dict = {}                  # the playlist it comes from, as an album: title, artist, track
         self.stop = threading.Event()
         self.removed = False
         self.dests: list[str] = []             # files yt-dlp writes for this item (their '.part' files hold the partial data)
@@ -2155,16 +2285,20 @@ def status_text(it: Item) -> str:
     if st == "done":
         return "✓ " + tr("Done") + (f"  ·  {it.size}" if it.size else "")
     if st == "skipped":
-        return "✓ " + tr("Already downloaded")
+        return "✓ " + tr("Left out - it is a live stream" if it.live else "Already downloaded")
     if st == "failed":
         return "✗ " + (friendly_error(it.error) if it.error else tr("Failed"))
     kept = partial_size(it.dests)
     return tr("Cancelled") + ("  ·  " + tr("{size} kept", size=fmt_size(kept)) if kept else "")
 
 
+NO_PREVIEW = "No preview available - will still try to download"
+
+
 def card_meta(it: Item) -> str:
     """The grey line under a card's title: channel and what was changed for this item (or the link)."""
-    return "  ·  ".join(x for x in (it.uploader, ("⚙ " + overrides_summary(it.overrides)) if it.overrides else "")
+    return "  ·  ".join(x for x in (tr(it.uploader) if it.uploader == NO_PREVIEW else it.uploader,
+                                    ("⚙ " + overrides_summary(it.overrides)) if it.overrides else "")
                         if x) or (it.url if it.title != it.url else "")
 
 
