@@ -4,7 +4,7 @@ Homebrew cask. The release workflow runs it and attaches the result as simple-yt
 
     python packaging/make_manifests.py 3.2 OUT_DIR simple-ytdlp-setup.exe simple-ytdlp-macos.dmg simple-ytdlp-macos-intel.dmg
 
-Publishing them is done by hand (see "Package managers" in the README): the winget files go into a pull request
+Publishing them is done by hand (see "Package managers" in docs/development.md): the winget files go into a pull request
 to microsoft/winget-pkgs, the cask into a Homebrew tap.
 """
 import hashlib

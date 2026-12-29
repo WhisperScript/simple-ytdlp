@@ -31,7 +31,7 @@ below. They keep their own licenses; follow the links for the full texts and the
 Qt and PySide6 are included unmodified, as separate library files that the program loads when it starts (on Windows
 and Linux the single-file program unpacks them into a temporary folder; in the Mac app they are inside
 `simple-ytdlp.app/Contents`). You may replace them with your own versions: the complete source of simple-ytdlp is in
-this repository, and the README ("Building the programs") shows how to build the program with any version of these
+this repository, and [docs/development.md](docs/development.md) ("Building the programs") shows how to build the program with any version of these
 libraries - or run it from the source with the PySide6 of your choice ("Run it from the script").
 
 ## About FFmpeg
