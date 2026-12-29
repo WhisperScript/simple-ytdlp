@@ -233,7 +233,7 @@ jobs:
           name: simple-ytdlp-extension
           path: simple-ytdlp-extension*.zip
 
-  # What winget and Homebrew need to offer this version (published by hand, see the README).
+  # What winget and Homebrew need to offer this version (published by hand, see docs/development.md).
   manifests:
     needs: [prepare, build]
     runs-on: ubuntu-latest
